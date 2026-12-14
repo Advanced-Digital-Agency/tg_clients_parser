@@ -76,3 +76,19 @@ async def deliver_recipient(bot: Bot, database: Database, username: str) -> None
             return
         # The Bot API's default per-chat rate is approximately one message per second.
         await asyncio.sleep(1.05)
+
+
+async def deliver_daily(bot: Bot, database: Database, username: str, today) -> None:
+    await database.communities.start_day(username, today)
+    chat_id = await database.chat_id(username)
+    if chat_id is None:
+        return
+
+    async def send(text: str):
+        chat = await bot.get_chat(chat_id)
+        if chat.type != ChatType.PRIVATE or not chat.username or "@" + chat.username.lower() != username:
+            raise ValueError("Recipient needs to register again with /start")
+        await bot.send_message(chat_id, text, link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+    while await database.communities.daily_part(username, today, send):
+        await asyncio.sleep(1.05)

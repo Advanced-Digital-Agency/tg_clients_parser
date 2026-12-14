@@ -1,8 +1,11 @@
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
 import os
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -17,7 +20,9 @@ from telethon import types, utils
 
 from tg_clients_parser.config import Settings
 from tg_clients_parser.db import Database
-from tg_clients_parser.main import collect_posts, collect_source, run, scheduled_reports
+from tg_clients_parser.discovery import discover, seed
+from tg_clients_parser.tg.bot import MOSCOW, deliver_daily
+from tg_clients_parser.main import collect_posts, collect_source, monitor, run, scan_configured
 from tg_clients_parser.models import Post, Source, SourceUnavailable
 from tg_clients_parser.tg.bot import create_dispatcher, deliver_recipient, report_parts
 from tg_clients_parser.tg.parser import TelegramParser
@@ -39,9 +44,12 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             "DATABASE_URL": "postgresql://test",
             "REPORT_FREQUENCY_HOUR": "0.5",
             "REPORT_FOR": '["@Alice", "@ALICE", "@bob"]',
-            "SOURCES": '["@Example", "https://t.me/s/example/10", "https://t.me/+invite"]',
+            "SOURCES": '["@ignored"]',
         }
-        with patch.dict(os.environ, values, clear=True):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, values, clear=True):
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps({"sources": ["@Example", "https://t.me/s/example/10", "https://t.me/+invite"]}))
+            os.environ["DISCOVERY_CONFIG"] = str(path)
             settings = Settings.from_env()
             self.assertEqual(settings.interval_seconds, 1800)
             self.assertEqual(settings.recipients, ("@alice", "@bob"))
@@ -142,6 +150,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         with patch("tg_clients_parser.main.Bot", return_value=bot), \
                 patch("tg_clients_parser.main.asyncpg.create_pool", return_value=AsyncMock()), \
                 patch.object(Database, "initialize", AsyncMock()), \
+                patch("tg_clients_parser.main.monitor", new=report), \
                 patch("tg_clients_parser.main.create_dispatcher", return_value=dispatcher), \
                 patch("tg_clients_parser.main.scheduled_reports", new=report):
             task = asyncio.create_task(run(settings))
@@ -151,6 +160,35 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
                 await task
         dispatcher.stop_polling.assert_awaited_once()
 
+    async def test_configured_scans_continue_during_slow_delivery(self):
+        from tg_clients_parser.main import scheduled_reports
+
+        settings = SimpleNamespace(sources=(Source.parse("@example"),), recipients=("@alice",), interval_seconds=0.01)
+        initial = asyncio.Event()
+        delivering = asyncio.Event()
+        rescanned = asyncio.Event()
+
+        async def deliver(*args):
+            delivering.set()
+            await asyncio.Event().wait()
+
+        async def collect(*args):
+            if delivering.is_set():
+                rescanned.set()
+            return "telegram"
+
+        with patch("tg_clients_parser.main.collect_source", collect), patch("tg_clients_parser.main.deliver_recipient", deliver):
+            tasks = [
+                asyncio.create_task(scan_configured(AsyncMock(), settings, Mock(), Mock(), initial)),
+                asyncio.create_task(scheduled_reports(Mock(), AsyncMock(), settings, initial)),
+            ]
+            try:
+                await asyncio.wait_for(rescanned.wait(), 2)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
     async def test_scheduler_uses_configured_interval_and_repeats(self):
         settings = SimpleNamespace(sources=(Source.parse("@example"),), recipients=(), interval_seconds=1800)
         collect = AsyncMock()
@@ -158,7 +196,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
                 patch("tg_clients_parser.main.monotonic", return_value=0), \
                 patch("tg_clients_parser.main.asyncio.sleep", AsyncMock(side_effect=[None, asyncio.CancelledError])) as sleep:
             with self.assertRaises(asyncio.CancelledError):
-                await scheduled_reports(Mock(), Mock(), settings, Mock(), Mock())
+                await scan_configured(AsyncMock(), settings, Mock(), Mock(), asyncio.Event())
         self.assertEqual(collect.await_count, 2)
         self.assertEqual([call.args for call in sleep.await_args_list], [(1800,), (1800,)])
 
@@ -176,6 +214,89 @@ class PostgreSQLTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.pool.close)
         self.database = Database(self.pool)
         await self.database.initialize()
+
+    async def test_discovery_seeds_searches_and_revisits_stored_sources(self):
+        with patch.dict(os.environ, {"TG_BOT_SECRET_KEY": "1:dummy", "DATABASE_URL": "unused"}, clear=True):
+            settings = Settings.from_env()
+        self.assertEqual(len(settings.catalog), len({item["url"] for item in settings.catalog}))
+        self.assertTrue({"BY", "RU"} <= {item.get("country") for item in settings.catalog})
+        settings = replace(settings, queries=("jobs",), directories=())
+        await self.database.save(POST, ())
+        await seed(self.database, settings)
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM communities WHERE origin = 'regional'"), 28)
+        due = await self.database.communities.due(3600, ["@example"])
+        self.assertEqual({row["source"] for row in due[:28]}, {
+            Source.parse(item["url"]).value for item in settings.catalog if item.get("country")
+        })
+        self.assertTrue(await self.pool.fetchval(
+            "SELECT count(*) > 2500 FROM communities WHERE origin = 'catalog'"
+        ))
+        await self.pool.execute("DELETE FROM communities WHERE origin IN ('catalog', 'regional')")
+        chat = types.Channel(id=123, title="Jobs", photo=types.ChatPhotoEmpty(), date=DATE, username="JobsChat")
+        client = AsyncMock(return_value=SimpleNamespace(chats=[chat]))
+        client.is_connected = Mock(return_value=True)
+        client.iter_dialogs = Mock(return_value=stream(SimpleNamespace(entity=types.Channel(
+            id=124, title="Dialogs", photo=types.ChatPhotoEmpty(), date=DATE, username="dialogs",
+        ))))
+        await discover(self.database, settings, TelegramParser(client), None)
+        self.assertEqual(client.await_args.args[0].q, "jobs")
+        store = self.database.communities
+        await store.add(["@stored"], "database")
+        post = replace(POST, message_id=11, task="t.me/s/FooChat/15 t.me/+secret",
+                       links=("https://t.me/OtherChat",))
+        await collect_posts(self.database, "preview", stream(post), ())
+        due = {row["source"] for row in await store.due(3600, [])}
+        self.assertEqual(due, {"@example", "@jobschat", "@dialogs", "@stored", "@foochat", "@otherchat"})
+        await store.checked("@stored", None)
+        await store.checked("@foochat", "preview")
+        self.assertEqual(len(await store.due(3600, ["@example"])), 3)
+        self.assertEqual(len(await Database(self.pool).communities.due(0, [])), 6)
+
+    async def test_monitor_follows_new_links_and_retries_failed_sources(self):
+        settings = Settings("1:dummy", "unused", 3600, (), (), None, None, "unused", None, None)
+        await self.database.communities.add(["@broken", "@example"], "database")
+
+        async def posts(source):
+            if source.value == "@broken":
+                raise SourceUnavailable("no history")
+            if source.value == "@example":
+                yield replace(POST, task="https://t.me/related")
+            else:
+                yield replace(POST, peer_id=PEER - 1, source="https://t.me/related/10")
+
+        browser = Mock(posts=lambda source, reader: posts(source), public_community=AsyncMock(return_value=False))
+        telegram = Mock(client=None, posts=posts)
+        with patch("tg_clients_parser.main.asyncio.sleep", AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await monitor(self.database, settings, telegram, browser)
+        rows = await self.pool.fetch("SELECT source, reader FROM communities WHERE checked_at IS NOT NULL")
+        self.assertEqual(dict(rows), {"@broken": None, "@example": "telegram", "@related": "telegram"})
+        self.assertEqual(len(await self.database.communities.due(0, [])), 3)
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM posts"), 2)
+
+    async def test_daily_summary_retries_parts_and_includes_empty_days(self):
+        today = datetime.now(MOSCOW).date()
+        store = self.database.communities
+        await store.start_day("@alice", today)
+        await self.database.register("@alice", 42)
+        await store.add([f"@group{i:02}" for i in range(52)], "search")
+        await store.add(["@unknown"], "post", False)
+        bot = AsyncMock()
+        bot.get_chat.return_value = SimpleNamespace(type="private", username="alice")
+        bot.send_message.side_effect = [None, OSError()]
+        with patch("tg_clients_parser.tg.bot.asyncio.sleep", AsyncMock()):
+            with self.assertRaises(OSError):
+                await deliver_daily(bot, self.database, "@alice", today + timedelta(days=1))
+            bot.send_message.side_effect = None
+            await deliver_daily(bot, Database(self.pool), "@alice", today + timedelta(days=2))
+            await deliver_daily(bot, self.database, "@alice", today + timedelta(days=2))
+        messages = [call.args[1] for call in bot.send_message.await_args_list]
+        self.assertEqual(len(messages), 4)
+        self.assertEqual(messages[1], messages[2])
+        self.assertIn("@group51", messages[2])
+        self.assertNotIn("@group00", messages[2])
+        self.assertNotIn("@unknown", "".join(messages))
+        self.assertIn("Новых источников нет", messages[3])
 
     async def test_only_new_posts_queue_and_deliver_even_across_readers_and_restarts(self):
         await asyncio.gather(

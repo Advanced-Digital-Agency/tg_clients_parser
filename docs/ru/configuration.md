@@ -10,7 +10,6 @@ TG Clients Parser настраивается через переменные о�
 | `DATABASE_URL` | да | — | Строка подключения к PostgreSQL, например `postgresql://parser:password@localhost:5432/parser` |
 | `REPORT_FREQUENCY_HOUR` | нет | `1` | Интервал сканирования и рассылки отчётов в часах (положительное дробное число) |
 | `REPORT_FOR` | нет | `[]` | JSON-массив получателей отчётов, например `["@thevudce", "@SavvaTochilin", "@pavel1711"]` |
-| `SOURCES` | нет | `[]` | JSON-массив источников: `@username`, ссылки `t.me`, инвайт-ссылки или точные названия каналов/групп |
 | `TG_API_ID` | нет\* | — | API ID от [my.telegram.org](https://my.telegram.org) (нужен вместе с `TG_API_HASH`) |
 | `TG_API_HASH` | нет\* | — | API Hash от my.telegram.org |
 | `TG_SESSION` | нет | `tg_clients_parser` | Путь к сессии Telethon без суффикса `.session` |
@@ -30,8 +29,6 @@ DATABASE_URL=postgresql://parser:password@localhost:5432/parser
 REPORT_FREQUENCY_HOUR=1
 REPORT_FOR=["@thevudce", "@SavvaTochilin", "@pavel1711"]
 
-# Источники
-SOURCES=["@example_jobs", "https://t.me/example_group", "Exact source title"]
 
 # Сессия Telethon (опционально)
 TG_API_ID=
@@ -56,7 +53,6 @@ python -m playwright install --with-deps chromium
 export TG_BOT_SECRET_KEY='123456789:AA...'
 export DATABASE_URL='postgresql://parser:password@localhost:5432/parser'
 export REPORT_FOR='["@thevudce", "@SavvaTochilin", "@pavel1711"]'
-export SOURCES='["@example_jobs"]'
 
 # Запустите сервис
 tg_clients_parser
@@ -110,7 +106,12 @@ TelegramClient(
 
 ## 5. Источники отчётов
 
-Поддерживаемые формы в `SOURCES`:
+Готовый [JSON](../../src/tg_clients_parser/discovery.json) входит в пакет и Docker.
+Список источников в `.env` больше не используется. Если ранее задавали источники
+вручную, перенесите их в поле `sources` собственной копии JSON и укажите путь
+к ней в `DISCOVERY_CONFIG`. Не публикуйте приватные приглашения.
+
+Поддерживаемые формы в `sources`:
 - `@username` — публичный канал или группа;
 - `https://t.me/username` и `https://t.me/s/username/10` — ссылки на канал/пост;
 - `https://t.me/+invitehash` — приватный источник по инвайт-ссылке;
@@ -148,3 +149,28 @@ python -m unittest discover -s tests -v
 ├── tests/
 └── experiments/
 ```
+
+## Автопоиск и ежедневная сводка
+
+При запуске агент берёт источники и ссылки из сохранённых публикаций и импортирует каталог. Публичные диалоги и поиск
+Telegram требуют авторизованной сессии Telethon. Без неё остаются каталог,
+страницы сайтов, публичные ссылки из сообщений и браузерные способы чтения.
+Агент не вступает в группы по приглашениям из найденных сообщений.
+
+[Исследование](research.md) описывает выборку по Беларуси и России.
+В JSON поле `queries` содержит поисковые запросы, `pages` — HTTPS-страницы,
+`communities` — каталог с метаданными. В адресах страниц вместо `{query}`
+подставляется каждый запрос с URL-кодированием. Страницы должны содержать
+текст или ссылки без выполнения JavaScript.
+
+Таблица `communities` хранит источники между запусками. Удаление из настроек
+не удаляет запись из БД. Проверки повторяются через `REPORT_FREQUENCY_HOUR`
+с учётом длины очереди. Для автоматически найденных источников каждый способ
+чтения начинает с 30 последних сообщений, затем читает новые. Каждая текстовая
+публикация попадает в очередь уведомлений. При большом каталоге их может быть много.
+
+После полуночи по Москве зарегистрированные через `/start` получатели из
+`REPORT_FOR` получают список новых каналов и групп за прошедший день, даже если
+список пуст. Первый отчёт включает импортированные сообщества. Ссылки и записи
+без типа ждут подтверждения. Значение `reader = 'landing'` означает, что группа
+видна, но история недоступна. После сбоя рассылка продолжается с неотправленной части.

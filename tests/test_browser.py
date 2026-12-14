@@ -93,3 +93,32 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(post.source, "https://t.me/c/456/10")
                 older = await anext(posts)
                 self.assertEqual((older.message_id, older.task), (9, "Earlier post"))
+
+    async def test_directory_discovery_and_public_group_without_history(self):
+        from unittest.mock import AsyncMock
+        from tg_clients_parser.config import Settings
+        from tg_clients_parser.discovery import discover
+        from tg_clients_parser.main import collect_source
+        from tg_clients_parser.tg.parser import TelegramParser
+
+        async with AsyncExitStack() as resources:
+            browser = BrowserParser(resources, None, os.environ["TEST_CHROMIUM_EXECUTABLE"])
+            context = await browser.context("preview")
+            async def handle(route):
+                body = (
+                    '<a href="https://t.me/GroupChat">Group</a> t.me/+private'
+                    if "directory.test" in route.request.url
+                    else '<div class="tgme_page_extra">123 members</div>'
+                )
+                await route.fulfill(content_type="text/html", body=body)
+
+            await context.route("**/*", handle)
+            database = AsyncMock()
+            settings = Settings("1:dummy", "unused", 3600, (), (), None, None, "unused", None, None,
+                                directories=("https://directory.test/",))
+            telegram = TelegramParser(None)
+            await discover(database, settings, telegram, browser)
+            database.communities.add.assert_awaited_once_with({"@groupchat"}, "directory", False)
+            reader = await collect_source(database, Source.parse("@groupchat"), (), telegram, browser, True)
+            self.assertEqual(reader, "landing")
+            database.save.assert_not_awaited()

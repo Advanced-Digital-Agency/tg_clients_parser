@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing
+from datetime import datetime
 from functools import partial
 import logging
 from time import monotonic
@@ -11,9 +12,10 @@ from telethon import TelegramClient
 
 from .config import Settings
 from .db import Database
+from .discovery import discover, links, seed
 from .models import Post, Source, SourceUnavailable
 from .playwrite.parser import BrowserParser
-from .tg.bot import create_dispatcher, deliver_recipient
+from .tg.bot import MOSCOW, create_dispatcher, deliver_daily, deliver_recipient
 from .tg.parser import TelegramParser
 
 LOG = logging.getLogger(__name__)
@@ -21,7 +23,9 @@ LOG = logging.getLogger(__name__)
 
 async def collect_posts(
     database: Database, reader: str, posts: AsyncIterator[Post], recipients: tuple[str, ...],
+    automatic: bool = False,
 ) -> None:
+    seen = 0
     newest = None
     async with aclosing(posts):
         async for post in posts:
@@ -32,8 +36,14 @@ async def collect_posts(
                 raise SourceUnavailable("Source changed during the scan")
             if post.message_id <= position:
                 break
+            candidates = links("\n".join((post.task, *post.links)))
+            if candidates:
+                await database.communities.add(candidates, "post", False)
             if post.task:
                 await database.save(post, recipients)
+            seen += 1
+            if automatic and not position and seen >= 30:
+                break
     if newest is not None:
         await database.advance(reader, newest.peer_id, newest.message_id)
 
@@ -41,40 +51,98 @@ async def collect_posts(
 async def collect_source(
     database: Database, source: Source, recipients: tuple[str, ...],
     telegram: TelegramParser, browser: BrowserParser,
-) -> None:
+    automatic: bool = False, confirmed: bool = False,
+) -> str | None:
     readers = (
         ("telegram", telegram.posts),
         ("preview", partial(browser.posts, reader="preview")),
         ("web", partial(browser.posts, reader="web")),
     )
     failures = []
+    landing = False
     for reader, read in readers:
+        if automatic and reader == "web" and source.username and not confirmed:
+            landing = await browser.public_community(source)
+            if not landing:
+                break
         try:
-            await collect_posts(database, reader, read(source), recipients)
-            return
+            await collect_posts(database, reader, read(source), recipients, automatic)
+            return reader
         except SourceUnavailable as exc:
             failures.append(f"{reader} ({exc})")
+    if landing or (automatic and confirmed and source.username and await browser.public_community(source)):
+        return "landing"
     LOG.warning("Could not read %s via %s", source.label, ", ".join(failures))
 
 
-async def scheduled_reports(
-    bot: Bot, database: Database, settings: Settings, telegram: TelegramParser, browser: BrowserParser,
-) -> None:
+async def scan_configured(database, settings, telegram, browser, initial_scan: asyncio.Event):
     while True:
         started = monotonic()
-        try:
-            for source in settings.sources:
-                await collect_source(database, source, settings.recipients, telegram, browser)
-            # Deliver independently so a blocked or slow recipient does not delay others.
-            results = await asyncio.gather(*(
-                deliver_recipient(bot, database, username) for username in settings.recipients
-            ), return_exceptions=True)
-            for username, result in zip(settings.recipients, results):
-                if isinstance(result, Exception):
-                    LOG.error("Delivery to %s failed (%s)", username, type(result).__name__)
-        except (asyncpg.PostgresError, OSError) as exc:
-            LOG.error("Report scan failed (%s); retrying on the next cycle", type(exc).__name__)
+        for source in settings.sources:
+            try:
+                reader = await collect_source(database, source, settings.recipients, telegram, browser)
+                await database.communities.checked(source.value, reader)
+            except Exception:
+                LOG.exception("Configured source scan failed for %s", source.label)
+        initial_scan.set()
         await asyncio.sleep(max(0, settings.interval_seconds - (monotonic() - started)))
+
+
+async def scheduled_reports(bot: Bot, database: Database, settings: Settings, initial_scan: asyncio.Event) -> None:
+    await initial_scan.wait()
+    while True:
+        started = monotonic()
+        results = await asyncio.gather(*(
+            deliver_recipient(bot, database, username) for username in settings.recipients
+        ), return_exceptions=True)
+        for username, result in zip(settings.recipients, results):
+            if isinstance(result, Exception):
+                LOG.error("Delivery to %s failed (%s)", username, type(result).__name__)
+        await asyncio.sleep(max(0, settings.interval_seconds - (monotonic() - started)))
+
+
+async def monitor(database, settings, telegram, browser):
+    seeded = False
+    configured = [source.value for source in settings.sources]
+    next_search = 0
+    while True:
+        try:
+            if not seeded:
+                await seed(database, settings)
+                seeded = True
+            if monotonic() >= next_search:
+                next_search = monotonic() + settings.interval_seconds
+                await discover(database, settings, telegram, browser)
+            rows = await database.communities.due(settings.interval_seconds, configured)
+            if not rows:
+                await asyncio.sleep(min(60, settings.interval_seconds))
+            for row in rows:
+                value = row["source"]
+                reader = None
+                try:
+                    source = Source.parse(value)
+                    reader = await collect_source(
+                        database, source, settings.recipients, telegram, browser,
+                        automatic=True, confirmed=row["found_at"] is not None,
+                    )
+                except Exception:
+                    LOG.exception("Community scan failed")
+                await database.communities.checked(value, reader)
+        except Exception:
+            LOG.exception("Discovery interrupted, retrying in one minute")
+            await asyncio.sleep(60)
+
+
+async def daily_reports(bot, database, settings):
+    while True:
+        today = datetime.now(MOSCOW).date()
+        results = await asyncio.gather(*(
+            deliver_daily(bot, database, username, today) for username in settings.recipients
+        ), return_exceptions=True)
+        for username, result in zip(settings.recipients, results):
+            if isinstance(result, Exception):
+                LOG.error("Daily delivery to %s failed (%s)", username, type(result).__name__)
+        await asyncio.sleep(60)
 
 
 async def run(settings: Settings) -> None:
@@ -99,20 +167,27 @@ async def run(settings: Settings) -> None:
         polling = asyncio.create_task(
             dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False),
         )
-        reporting = asyncio.create_task(scheduled_reports(bot, database, settings, telegram, browser))
+        initial_scan = asyncio.Event()
+        workers = (
+            asyncio.create_task(scan_configured(database, settings, telegram, browser, initial_scan)),
+            asyncio.create_task(scheduled_reports(bot, database, settings, initial_scan)),
+            asyncio.create_task(monitor(database, settings, telegram, browser)),
+            asyncio.create_task(daily_reports(bot, database, settings)),
+        )
         try:
-            done, _ = await asyncio.wait((polling, reporting), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait((polling, *workers), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
-            reporting.cancel()
+            for worker in workers:
+                worker.cancel()
             if not polling.done():
                 try:
                     await dispatcher.stop_polling()
                 except RuntimeError:
                     # Cancellation can arrive before the polling task starts.
                     polling.cancel()
-            await asyncio.gather(polling, reporting, return_exceptions=True)
+            await asyncio.gather(polling, *workers, return_exceptions=True)
 
 
 def main() -> None:

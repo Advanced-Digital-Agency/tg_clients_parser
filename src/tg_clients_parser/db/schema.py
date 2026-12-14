@@ -3,6 +3,21 @@
 import asyncpg
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS communities (
+    source TEXT PRIMARY KEY,
+    origin TEXT NOT NULL DEFAULT 'database',
+    found_at TIMESTAMPTZ DEFAULT now(),
+    added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    checked_at TIMESTAMPTZ,
+    reader TEXT
+);
+CREATE INDEX IF NOT EXISTS community_found ON communities (found_at);
+CREATE INDEX IF NOT EXISTS community_schedule ON communities (coalesce(checked_at, added_at));
+CREATE TABLE IF NOT EXISTS discovery_progress (
+    username TEXT PRIMARY KEY,
+    report_day DATE NOT NULL,
+    last_source TEXT
+);
 CREATE TABLE IF NOT EXISTS posts (
     peer_id BIGINT NOT NULL,
     message_id BIGINT NOT NULL,

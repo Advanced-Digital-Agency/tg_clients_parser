@@ -19,3 +19,6 @@ dependencies = [
 
 [project.scripts]
 tg_clients_parser = "tg_clients_parser.main:main"
+
+[tool.setuptools.package-data]
+tg_clients_parser = ["discovery.json"]

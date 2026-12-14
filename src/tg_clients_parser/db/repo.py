@@ -7,6 +7,7 @@ import asyncpg
 
 from ..models import Post
 from .models import Delivery
+from .communities import Communities
 from .schema import initialize
 
 
@@ -105,6 +106,7 @@ class Database:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
         self.posts = PostsRepository(pool)
+        self.communities = Communities(pool)
         self.positions = PositionsRepository(pool)
         self.recipients = RecipientsRepository(pool)
         self.deliveries = DeliveriesRepository(pool)
