@@ -37,9 +37,11 @@ async def seed(database: Database, settings: Settings):
     async with database.pool.acquire() as conn, conn.transaction():
         async for row in conn.cursor("SELECT source, task FROM posts", prefetch=200):
             value = row["source"]
-            if value and not value.startswith(("https://t.me/+", "https://t.me/joinchat/")):
+            if value:
                 try:
-                    existing.add(Source.parse(value).value)
+                    source = Source.parse(value)
+                    if not source.invite:
+                        existing.add(source.value)
                 except ValueError:
                     pass
             candidates.update(links(row["task"]))

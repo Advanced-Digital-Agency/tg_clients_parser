@@ -75,23 +75,29 @@ async def collect_source(
     LOG.warning("Could not read %s via %s", source.label, ", ".join(failures))
 
 
-async def scheduled_reports(
-    bot: Bot, database: Database, settings: Settings, telegram: TelegramParser, browser: BrowserParser,
-) -> None:
+async def scan_configured(database, settings, telegram, browser, initial_scan: asyncio.Event):
     while True:
         started = monotonic()
-        try:
-            for source in settings.sources:
-                await collect_source(database, source, settings.recipients, telegram, browser)
-            # Deliver independently so a blocked or slow recipient does not delay others.
-            results = await asyncio.gather(*(
-                deliver_recipient(bot, database, username) for username in settings.recipients
-            ), return_exceptions=True)
-            for username, result in zip(settings.recipients, results):
-                if isinstance(result, Exception):
-                    LOG.error("Delivery to %s failed (%s)", username, type(result).__name__)
-        except (asyncpg.PostgresError, OSError) as exc:
-            LOG.error("Report scan failed (%s); retrying on the next cycle", type(exc).__name__)
+        for source in settings.sources:
+            try:
+                reader = await collect_source(database, source, settings.recipients, telegram, browser)
+                await database.communities.checked(source.value, reader)
+            except Exception:
+                LOG.exception("Configured source scan failed for %s", source.label)
+        initial_scan.set()
+        await asyncio.sleep(max(0, settings.interval_seconds - (monotonic() - started)))
+
+
+async def scheduled_reports(bot: Bot, database: Database, settings: Settings, initial_scan: asyncio.Event) -> None:
+    await initial_scan.wait()
+    while True:
+        started = monotonic()
+        results = await asyncio.gather(*(
+            deliver_recipient(bot, database, username) for username in settings.recipients
+        ), return_exceptions=True)
+        for username, result in zip(settings.recipients, results):
+            if isinstance(result, Exception):
+                LOG.error("Delivery to %s failed (%s)", username, type(result).__name__)
         await asyncio.sleep(max(0, settings.interval_seconds - (monotonic() - started)))
 
 
@@ -161,9 +167,10 @@ async def run(settings: Settings) -> None:
         polling = asyncio.create_task(
             dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False),
         )
-        reporting = asyncio.create_task(scheduled_reports(bot, database, settings, telegram, browser))
+        initial_scan = asyncio.Event()
         workers = (
-            reporting,
+            asyncio.create_task(scan_configured(database, settings, telegram, browser, initial_scan)),
+            asyncio.create_task(scheduled_reports(bot, database, settings, initial_scan)),
             asyncio.create_task(monitor(database, settings, telegram, browser)),
             asyncio.create_task(daily_reports(bot, database, settings)),
         )

@@ -19,7 +19,7 @@ from tg_clients_parser.config import Settings
 from tg_clients_parser.db import Database
 from tg_clients_parser.discovery import discover, seed
 from tg_clients_parser.tg.bot import MOSCOW, deliver_daily
-from tg_clients_parser.main import collect_posts, collect_source, monitor, run, scheduled_reports
+from tg_clients_parser.main import collect_posts, collect_source, monitor, run, scan_configured
 from tg_clients_parser.models import Post, Source, SourceUnavailable
 from tg_clients_parser.tg.bot import create_dispatcher, deliver_recipient, report_parts
 from tg_clients_parser.tg.parser import TelegramParser
@@ -154,6 +154,35 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
                 await task
         dispatcher.stop_polling.assert_awaited_once()
 
+    async def test_configured_scans_continue_during_slow_delivery(self):
+        from tg_clients_parser.main import scheduled_reports
+
+        settings = SimpleNamespace(sources=(Source.parse("@example"),), recipients=("@alice",), interval_seconds=0.01)
+        initial = asyncio.Event()
+        delivering = asyncio.Event()
+        rescanned = asyncio.Event()
+
+        async def deliver(*args):
+            delivering.set()
+            await asyncio.Event().wait()
+
+        async def collect(*args):
+            if delivering.is_set():
+                rescanned.set()
+            return "telegram"
+
+        with patch("tg_clients_parser.main.collect_source", collect), patch("tg_clients_parser.main.deliver_recipient", deliver):
+            tasks = [
+                asyncio.create_task(scan_configured(AsyncMock(), settings, Mock(), Mock(), initial)),
+                asyncio.create_task(scheduled_reports(Mock(), AsyncMock(), settings, initial)),
+            ]
+            try:
+                await asyncio.wait_for(rescanned.wait(), 2)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
     async def test_scheduler_uses_configured_interval_and_repeats(self):
         settings = SimpleNamespace(sources=(Source.parse("@example"),), recipients=(), interval_seconds=1800)
         collect = AsyncMock()
@@ -161,7 +190,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
                 patch("tg_clients_parser.main.monotonic", return_value=0), \
                 patch("tg_clients_parser.main.asyncio.sleep", AsyncMock(side_effect=[None, asyncio.CancelledError])) as sleep:
             with self.assertRaises(asyncio.CancelledError):
-                await scheduled_reports(Mock(), Mock(), settings, Mock(), Mock())
+                await scan_configured(AsyncMock(), settings, Mock(), Mock(), asyncio.Event())
         self.assertEqual(collect.await_count, 2)
         self.assertEqual([call.args for call in sleep.await_args_list], [(1800,), (1800,)])
 
