@@ -1,5 +1,4 @@
 import asyncio
-from collections.abc import Mapping
 import logging
 from zoneinfo import ZoneInfo
 
@@ -9,7 +8,8 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandStart
 from aiogram.types import LinkPreviewOptions, Message
 
-from ..models.database import Database
+from ..db import Database, Delivery
+from ..models import Post
 
 LOG = logging.getLogger(__name__)
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -31,13 +31,13 @@ def create_dispatcher(database: Database, recipients: tuple[str, ...]) -> Dispat
     return dispatcher
 
 
-def report_parts(row: Mapping) -> list[str]:
-    published = row["published_at"].astimezone(MOSCOW).strftime("%d.%m.%Y %H:%M:%S")
+def report_parts(post: Post) -> list[str]:
+    published = post.published_at.astimezone(MOSCOW).strftime("%d.%m.%Y %H:%M:%S")
     report = (
-        f"Имя клиента - {row['client_name']}\n"
+        f"Имя клиента - {post.client_name}\n"
         f"Дата и время публикации - {published} (МСК)\n"
-        f"Задача - {row['task']}\n"
-        f"Источник - {row['source']}"
+        f"Задача - {post.task}\n"
+        f"Источник - {post.source}"
     )
     parts = []
     start = length = 0
@@ -58,19 +58,19 @@ async def deliver_recipient(bot: Bot, database: Database, username: str) -> None
 
     while True:
         try:
-            async with database.claim(username) as (connection, row):
-                if row is None:
+            async with database.claim(username) as (connection, delivery):
+                if delivery is None:
                     return
                 chat = await bot.get_chat(chat_id)
                 if chat.type != ChatType.PRIVATE or not chat.username or "@" + chat.username.lower() != username:
                     LOG.warning("Recipient %s needs to register again with /start", username)
                     return
-                parts = report_parts(row)
-                index = row["next_part"]
+                parts = report_parts(delivery.post)
+                index = delivery.next_part
                 await bot.send_message(
                     chat_id, parts[index], link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
-                await database.delivered(connection, username, row, complete=index == len(parts) - 1)
+                await database.delivered(connection, username, delivery, complete=index == len(parts) - 1)
         except TelegramAPIError as exc:
             LOG.warning("Delivery to %s will be retried after %s", username, type(exc).__name__)
             return

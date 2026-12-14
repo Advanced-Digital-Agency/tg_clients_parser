@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import datetime, timezone
 import os
 from types import SimpleNamespace
@@ -15,9 +16,9 @@ import asyncpg
 from telethon import types, utils
 
 from tg_clients_parser.config import Settings
+from tg_clients_parser.db import Database
 from tg_clients_parser.main import collect_posts, collect_source, run, scheduled_reports
 from tg_clients_parser.models import Post, Source, SourceUnavailable
-from tg_clients_parser.models.database import Database
 from tg_clients_parser.tg.bot import create_dispatcher, deliver_recipient, report_parts
 from tg_clients_parser.tg.parser import TelegramParser
 
@@ -50,14 +51,14 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
                 Settings.from_env()
 
     def test_report_contains_moscow_date_and_splits_large_tasks(self):
-        values = vars(POST) | {"task": "🐈" * 3000}
-        parts = report_parts(values)
+        post = replace(POST, task="🐈" * 3000)
+        parts = report_parts(post)
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(len(part.encode("utf-16-le")) <= 8192 for part in parts))
         self.assertEqual(
             "".join(parts),
             "Имя клиента - Клиент\nДата и время публикации - 03.01.2026 01:30:00 (МСК)\n"
-            f"Задача - {values['task']}\nИсточник - https://t.me/example/10",
+            f"Задача - {post.task}\nИсточник - https://t.me/example/10",
         )
 
     async def test_only_allowlisted_private_start_registers(self):

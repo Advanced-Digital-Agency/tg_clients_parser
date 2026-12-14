@@ -116,3 +116,7 @@ Run `python experiments/preview_smoke.py` to check two pages from Telegram's
 public announcements channel in a real browser.
 With `TEST_DATABASE_URL` set, run `python experiments/service_smoke.py` to
 exercise the full service against a local Bot API fixture.
+
+## Документация
+
+- [Конфигурация на русском](docs/ru/configuration.md)

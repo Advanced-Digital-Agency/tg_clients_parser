@@ -10,8 +10,8 @@ import asyncpg
 from telethon import TelegramClient
 
 from .config import Settings
+from .db import Database
 from .models import Post, Source, SourceUnavailable
-from .models.database import Database
 from .playwrite.parser import BrowserParser
 from .tg.bot import create_dispatcher, deliver_recipient
 from .tg.parser import TelegramParser

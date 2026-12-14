@@ -1,0 +1,45 @@
+name: tg_clients_parser
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: parser
+      POSTGRES_USER: parser
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-parser}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U parser -d parser"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tg_clients_parser:latest
+    restart: unless-stopped
+    init: true
+    # Chromium crashes with the default 64 MB /dev/shm.
+    shm_size: "1gb"
+    env_file:
+      - .env
+    environment:
+      # Inside the network the database lives on the "db" service, not localhost.
+      DATABASE_URL: postgresql://parser:${POSTGRES_PASSWORD:-parser}@db:5432/parser
+      # Persist the Telethon session and the optional Chromium profile.
+      TG_SESSION: /app/data/tg_clients_parser
+      # Uncomment together with TG_WEB_PROFILE to use the signed-in web reader.
+      # TG_WEB_PROFILE: /app/data/telegram-profile
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - appdata:/app/data
+
+volumes:
+  pgdata:
+  appdata:

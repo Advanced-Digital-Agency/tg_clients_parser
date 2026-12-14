@@ -1,0 +1,20 @@
+# Keep the build context small and never bake local secrets into the image.
+.git
+.gitignore
+.env*
+*.session
+*.session-journal
+*.log
+*.csv
+*.xlsx
+data
+diagnostics
+experiments
+tests
+__pycache__
+*.py[cod]
+.venv
+venv
+.pytest_cache
+Dockerfile
+docker-compose.yml
