@@ -15,7 +15,7 @@ import asyncpg
 from telethon import types, utils
 
 from tg_clients_parser.config import Settings
-from tg_clients_parser.main import collect_posts, collect_source, scheduled_reports
+from tg_clients_parser.main import collect_posts, collect_source, run, scheduled_reports
 from tg_clients_parser.models import Post, Source, SourceUnavailable
 from tg_clients_parser.models.database import Database
 from tg_clients_parser.tg.bot import create_dispatcher, deliver_recipient, report_parts
@@ -119,6 +119,36 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         database.position.return_value = 10
         await collect_posts(database, "preview", stream(POST), ("@alice",))
         database.save.assert_not_awaited()
+
+    async def test_service_stops_dispatcher_before_closing_bot_on_cancellation(self):
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        bot = Mock(me=AsyncMock(), context=Mock(return_value=AsyncMock()))
+
+        async def poll(*args, **kwargs):
+            started.set()
+            await stopped.wait()
+
+        async def stop_polling():
+            bot.context.return_value.__aexit__.assert_not_awaited()
+            stopped.set()
+
+        async def report(*args):
+            await asyncio.Event().wait()
+
+        dispatcher = Mock(start_polling=AsyncMock(side_effect=poll), stop_polling=AsyncMock(side_effect=stop_polling))
+        settings = Settings("1:dummy", "unused", 3600, (), (), None, None, "unused", None, None)
+        with patch("tg_clients_parser.main.Bot", return_value=bot), \
+                patch("tg_clients_parser.main.asyncpg.create_pool", return_value=AsyncMock()), \
+                patch.object(Database, "initialize", AsyncMock()), \
+                patch("tg_clients_parser.main.create_dispatcher", return_value=dispatcher), \
+                patch("tg_clients_parser.main.scheduled_reports", new=report):
+            task = asyncio.create_task(run(settings))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        dispatcher.stop_polling.assert_awaited_once()
 
     async def test_scheduler_uses_configured_interval_and_repeats(self):
         settings = SimpleNamespace(sources=(Source.parse("@example"),), recipients=(), interval_seconds=1800)

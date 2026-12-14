@@ -96,15 +96,22 @@ async def run(settings: Settings) -> None:
         telegram = TelegramParser(client)
         browser = BrowserParser(resources, settings.browser_profile, settings.browser_executable)
         dispatcher = create_dispatcher(database, settings.recipients)
-        polling = asyncio.create_task(dispatcher.start_polling(bot, close_bot_session=False))
+        polling = asyncio.create_task(
+            dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False),
+        )
         reporting = asyncio.create_task(scheduled_reports(bot, database, settings, telegram, browser))
         try:
             done, _ = await asyncio.wait((polling, reporting), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
-            polling.cancel()
             reporting.cancel()
+            if not polling.done():
+                try:
+                    await dispatcher.stop_polling()
+                except RuntimeError:
+                    # Cancellation can arrive before the polling task starts.
+                    polling.cancel()
             await asyncio.gather(polling, reporting, return_exceptions=True)
 
 
