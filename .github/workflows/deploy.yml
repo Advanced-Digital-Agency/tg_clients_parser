@@ -75,45 +75,43 @@ jobs:
       SERVER_USER: ${{ vars.SERVER_USER || secrets.SERVER_USER }}
       SERVER_PATH: ${{ vars.SERVER_PATH || secrets.SERVER_PATH }}
       SERVER_PORT: ${{ vars.SERVER_PORT || secrets.SERVER_PORT }}
-      # The private key should be a Secret; vars.* is only a fallback.
-      SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY || vars.SERVER_SSH_KEY }}
+      # Root password for SSH (secret only; masked in logs).
+      SERVER_PASSWORD: ${{ secrets.SERVER_PASSWORD }}
       IMAGE: ghcr.io/advanced-digital-agency/tg_clients_parser:sha-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check deploy secrets
+      - name: Check deploy settings
         run: |
           missing=0
-          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_PATH; do
+          for name in SERVER_HOST SERVER_USER SERVER_PASSWORD SERVER_PATH; do
             if [ -z "${!name:-}" ]; then
-              echo "::error::Secret $name is not set"
+              echo "::error::$name is not set (add it under Settings > Secrets and variables > Actions)"
               missing=1
             fi
           done
           exit $missing
-      - name: Install SSH key
+      - name: Install sshpass and scan host key
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
           mkdir -p ~/.ssh
-          # Secrets pasted from Windows often carry CRLF; normalize to LF.
-          printf '%s' "$SERVER_SSH_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
-          printf '\n' >> ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          # Fail fast with a clear message if the key is corrupt or
-          # passphrase-protected (CI needs a passphrase-less key).
-          ssh-keygen -y -P "" -f ~/.ssh/id_ed25519 > /dev/null \
-            || { echo "::error::SERVER_SSH_KEY is not a valid passphrase-less OpenSSH private key"; exit 1; }
           PORT="${SERVER_PORT:-22}"
           ssh-keyscan -p "$PORT" "$SERVER_HOST" >> ~/.ssh/known_hosts
       - name: Ensure deploy directory exists
         run: |
           PORT="${SERVER_PORT:-22}"
-          ssh -o IdentitiesOnly=yes -p "$PORT" -i ~/.ssh/id_ed25519 "$SERVER_USER@$SERVER_HOST" \
-            "mkdir -p '$SERVER_PATH'"
+          export SSHPASS="$SERVER_PASSWORD"
+          sshpass -e ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+            -p "$PORT" "$SERVER_USER@$SERVER_HOST" "mkdir -p '$SERVER_PATH'"
       - name: Copy compose file to the server
         run: |
           PORT="${SERVER_PORT:-22}"
-          scp -o IdentitiesOnly=yes -P "$PORT" -i ~/.ssh/id_ed25519 docker-compose.yml "$SERVER_USER@$SERVER_HOST:$SERVER_PATH/docker-compose.yml"
+          export SSHPASS="$SERVER_PASSWORD"
+          sshpass -e scp -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+            -P "$PORT" docker-compose.yml "$SERVER_USER@$SERVER_HOST:$SERVER_PATH/docker-compose.yml"
       - name: Pull image and restart on the server
         run: |
           PORT="${SERVER_PORT:-22}"
-          ssh -o IdentitiesOnly=yes -p "$PORT" -i ~/.ssh/id_ed25519 "$SERVER_USER@$SERVER_HOST" \
+          export SSHPASS="$SERVER_PASSWORD"
+          sshpass -e ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+            -p "$PORT" "$SERVER_USER@$SERVER_HOST" \
             "cd '$SERVER_PATH' && APP_IMAGE='$IMAGE' docker compose pull app && APP_IMAGE='$IMAGE' docker compose up -d && sleep 5 && docker compose ps"

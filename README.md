@@ -164,10 +164,9 @@ One-time setup:
 - Repository **variables**: `SERVER_HOST`, `SERVER_USER`, `SERVER_PATH`
   (directory holding `docker-compose.yml` and `.env`), and optionally
   `SERVER_PORT` (defaults to 22). The workflow also accepts them as secrets.
-- Repository **secret**: `SERVER_SSH_KEY` — the private key whose public half
-  is in the server's `authorized_keys`. Keep it a secret, not a variable:
-  variables are visible to everyone with repo access and are not masked in
-  logs. (A `vars.SERVER_SSH_KEY` fallback exists, but do not rely on it.)
+- Repository **secret**: `SERVER_PASSWORD` — the server user's SSH password
+  (the deploy logs in with `sshpass`; the value is masked in logs). Keep it a
+  secret, never a variable.
 - On the server: Docker with the Compose plugin, a `.env` next to the
   compose file, and — while the GHCR package is private — a one-time
   `docker login ghcr.io` with a token that has `read:packages`.
