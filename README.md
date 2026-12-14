@@ -1,129 +1,118 @@
 # TG Clients Parser
 
-A command-line tool for structured collection of Telegram data. It extracts members, messages and invite links from public and private groups and channels, and exports everything to CSV files.
+A Telegram bot that reads configured channels and groups and sends new leads to
+a list of Telegram users on a schedule. It stores posts and delivery progress in
+PostgreSQL and uses the channel or group ID together with the message ID to
+recognize a previously seen post.
 
-## Features
+## Setup
 
-- Scrape **member lists** from public and private groups to CSV
-- Scrape **chat messages** from public and private groups to CSV
-- Extract and de-duplicate **t.me invite links** from chat history
-- Look up a **Telegram user** by username or (limited) numeric ID
-- Identify **sticker pack creator ID** (inferred via sticker set ID)
-- Proxy support:
-  - Save proxy (`--set-proxy`)
-  - Remove proxy (`--remove-proxy`)
-  - One-off proxy override (`--proxy`)
-
-## Requirements
-
-- Python 3.10+
-
-## Install
+Install Python 3.10 or later, start PostgreSQL, and create a database and a role
+with permission to create tables in its schema. Install the service and its
+browser dependencies.
 
 ```bash
-git clone https://github.com/Advanced-Digital-Agency/tg_clients_parser.git
-cd tg_clients_parser
-pip install -r requirements.txt
-pip install -e .
+python -m pip install .
+python -m playwright install --with-deps chromium
 ```
 
-Verify installation:
+Create a bot through [@BotFather](https://t.me/BotFather). Configure the service
+through environment variables.
 
 ```bash
-tg_clients_parser --help
+export TG_BOT_SECRET_KEY='YOUR_BOT_TOKEN'
+export DATABASE_URL='postgresql://parser:password@localhost:5432/parser'
+export REPORT_FREQUENCY_HOUR='1'
+export REPORT_FOR='["@pavel1711"]'
+export SOURCES='["@example_jobs", "https://t.me/example_group", "Exact source title"]'
 ```
 
-## Output Structure
+`REPORT_FOR` and `SOURCES` are JSON arrays and default to `[]`.
+`REPORT_FREQUENCY_HOUR` defaults to one hour and accepts a positive fractional
+value. Each recipient must send `/start` to the bot in a private chat so it
+can save their chat ID. The bot checks the current Telegram username before
+delivery. If a recipient changes their username, update the allowlist and have
+them send `/start` again.
 
-All collected data is stored in a single runtime folder:
+### Telegram history session
 
-```text
-TG Clients Parser Output/
-├── members/
-│   └── members_<target>_<timestamp>.csv
-├── chats/
-│   └── messages_<target>_<timestamp>.csv
-└── crawled_links/
-    └── crawled_links_<target>_<timestamp>.csv
-```
-
-## Telegram API Credentials
-
-- Go to **https://my.telegram.org** and log in with your Telegram account.
-- Open **API development tools** to generate your **API ID** and **API Hash**, which are required to authenticate the tool with Telegram.
-
-## Basic Usage
-
-Scrape members and chats:
+Configure a user session to search Telegram and read history directly. Generate
+an API ID and hash at [my.telegram.org](https://my.telegram.org), then authorize
+a session once from the same directory and as the same user that runs the
+service. An existing Telethon user session can also be reused by setting
+`TG_SESSION` to its path without the `.session` suffix.
 
 ```bash
-tg_clients_parser https://t.me/examplegroup --members --chats
+export TG_API_ID='YOUR_API_ID'
+export TG_API_HASH='YOUR_API_HASH'
+export TG_SESSION='tg_clients_parser'
+python -c 'import os; from telethon.sync import TelegramClient; TelegramClient(os.environ["TG_SESSION"], int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"]).start().disconnect()'
 ```
 
-Extract invite links only:
+Supported source forms include usernames, `t.me` channel and message links,
+invite links, and exact group or channel titles. Use usernames or links to
+disambiguate titles. Private sources require an account with access or a valid
+invitation. The service uses a configured invite to join through Telethon.
+
+### Browser fallback
+
+When the Telegram history session cannot read a source, Playwright tries its
+public web preview and follows the older-history pages. Public previews also
+work without a Telegram history session.
+
+For channels or groups with no public preview, set `TG_WEB_PROFILE` to a
+dedicated, private Chromium profile. Open Telegram Web K with that profile
+once and sign in using an account that has access. Close the setup browser
+before starting the service. Run the setup with the same Chromium installation
+as the service. If using system Chrome or Chromium, set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE` to its executable in both places.
 
 ```bash
-tg_clients_parser https://t.me/examplegroup --crawl-invites
+export TG_WEB_PROFILE='/path/to/private/telegram-profile'
+python - <<'PY'
+import os
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch_persistent_context(
+        os.environ["TG_WEB_PROFILE"], headless=False,
+        executable_path=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"),
+    )
+    browser.pages[0].goto("https://web.telegram.org/k/")
+    input("Sign in, join the configured private sources, then press Enter: ")
+    browser.close()
+PY
 ```
 
-User lookup:
+### Run
 
 ```bash
-tg_clients_parser --user 123456789
-tg_clients_parser --user @username
+tg_clients_parser
 ```
 
-Sticker pack creator lookup:
+The service scans on startup and on the configured interval. On its first
+successful scan it walks the accessible history. Later scans stop at the
+previously checked position. It reports text posts and media captions, using
+the author or channel name for the client and the message text for the task.
+
+Each report includes the client name, publication date and time in Moscow
+(`Europe/Moscow`), task text, and original post link when available. It sends
+reports only to the configured recipients. A failed delivery stays pending for
+the next cycle, independently of other recipients. Already delivered parts are
+recorded in PostgreSQL. If the process loses its connection after Telegram
+accepts a send and before PostgreSQL records it, the pending part may be retried.
+
+## Tests
 
 ```bash
-tg_clients_parser --sticker-pack https://t.me/addstickers/packname
+python -m unittest discover -s tests -v
 ```
 
-## Proxy Support
+Set `TEST_DATABASE_URL` to run the PostgreSQL integration checks. They use a
+temporary schema. Set `TEST_CHROMIUM_EXECUTABLE` to a Chrome or Chromium binary
+to run the Playwright integration checks, including with a system browser.
 
-SOCKS proxies are supported (Tor / VPN-friendly).
-
-One-off proxy:
-
-```bash
-tg_clients_parser --proxy socks5://127.0.0.1:9050 <target> --chats
-```
-
-Save proxy for future runs:
-
-```bash
-tg_clients_parser --set-proxy socks5://127.0.0.1:9050
-```
-
-Remove saved proxy:
-
-```bash
-tg_clients_parser --remove-proxy
-```
-
-## Authentication & Config
-
-On first run, the tool will prompt for:
-
-- Telegram API ID
-- Telegram API Hash
-- User account or bot token
-
-Credentials are stored locally in:
-
-```text
-~/.tg_clients_parser.conf
-```
-
-Session files are reused automatically.
-
-## Limitations
-
-- Some groups do not expose member lists
-- Private groups require valid invite links
-- Sticker creator attribution is not always guaranteed
-- Subject to Telegram API limits
-
-## Disclaimer
-
-Users are solely responsible for ensuring that their use of this tool complies with applicable laws and regulations, platform terms of service, and ethical research standards. The authors and contributors assume no liability for misuse of this tool or for any consequences arising from its use.
+Run `python experiments/preview_smoke.py` to check two pages from Telegram's
+public announcements channel in a real browser.
+With `TEST_DATABASE_URL` set, run `python experiments/service_smoke.py` to
+exercise the full service against a local Bot API fixture.

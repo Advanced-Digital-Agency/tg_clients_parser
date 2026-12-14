@@ -1,0 +1,211 @@
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+import os
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import SendMessage
+from aiogram.types import Update
+import asyncpg
+from telethon import types, utils
+
+from tg_clients_parser.config import Settings
+from tg_clients_parser.main import collect_posts, collect_source, run, scheduled_reports
+from tg_clients_parser.models import Post, Source, SourceUnavailable
+from tg_clients_parser.models.database import Database
+from tg_clients_parser.tg.bot import create_dispatcher, deliver_recipient, report_parts
+from tg_clients_parser.tg.parser import TelegramParser
+
+DATE = datetime(2026, 1, 2, 22, 30, tzinfo=timezone.utc)
+PEER = utils.get_peer_id(types.PeerChannel(456))
+POST = Post(PEER, 10, DATE, "Клиент", "Нужен сайт", "https://t.me/example/10")
+
+
+async def stream(*posts: Post) -> AsyncIterator[Post]:
+    for post in posts:
+        yield post
+
+
+class ReportTests(unittest.IsolatedAsyncioTestCase):
+    def test_settings_validate_and_normalize_usernames_and_sources(self):
+        values = {
+            "TG_BOT_SECRET_KEY": "1:secret",
+            "DATABASE_URL": "postgresql://test",
+            "REPORT_FREQUENCY_HOUR": "0.5",
+            "REPORT_FOR": '["@Alice", "@ALICE", "@bob"]',
+            "SOURCES": '["@Example", "https://t.me/s/example/10", "https://t.me/+invite"]',
+        }
+        with patch.dict(os.environ, values, clear=True):
+            settings = Settings.from_env()
+            self.assertEqual(settings.interval_seconds, 1800)
+            self.assertEqual(settings.recipients, ("@alice", "@bob"))
+            self.assertEqual(settings.sources, (Source.parse("@example"), Source.parse("t.me/+invite")))
+        with patch.dict(os.environ, {**values, "REPORT_FREQUENCY_HOUR": "nan"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "positive"):
+                Settings.from_env()
+
+    def test_report_contains_moscow_date_and_splits_large_tasks(self):
+        values = vars(POST) | {"task": "🐈" * 3000}
+        parts = report_parts(values)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(part.encode("utf-16-le")) <= 8192 for part in parts))
+        self.assertEqual(
+            "".join(parts),
+            "Имя клиента - Клиент\nДата и время публикации - 03.01.2026 01:30:00 (МСК)\n"
+            f"Задача - {values['task']}\nИсточник - https://t.me/example/10",
+        )
+
+    async def test_only_allowlisted_private_start_registers(self):
+        database = Mock(register=AsyncMock())
+        dispatcher = create_dispatcher(database, ("@alice",))
+        bot = Bot("123:dummy")
+        bot.session = AsyncMock()
+        async def send_start(username, chat_type="private"):
+            update = Update.model_validate({
+                "update_id": 1,
+                "message": {
+                    "message_id": 1, "date": 1768694400, "text": "/start",
+                    "chat": {"id": 99, "type": chat_type},
+                    "from": {"id": 99, "is_bot": False, "first_name": "User", "username": username},
+                },
+            }, context={"bot": bot})
+            await dispatcher.feed_update(bot, update)
+        await send_start("Other")
+        await send_start("Alice", "group")
+        database.register.assert_not_awaited()
+        bot.session.assert_not_awaited()
+        await send_start("ALICE")
+        database.register.assert_awaited_once_with("@alice", 99)
+        bot.session.assert_awaited_once()
+
+    async def test_telegram_reads_standard_history_and_normalizes_channel_identity(self):
+        client = Mock(
+            is_connected=Mock(return_value=True), is_user_authorized=AsyncMock(return_value=True),
+            get_entity=AsyncMock(return_value=types.Channel(
+                id=456, title="Example", photo=types.ChatPhotoEmpty(), date=DATE, username="example",
+            )),
+            iter_messages=Mock(return_value=stream(SimpleNamespace(
+                id=10, message="Нужен сайт", post_author="Клиент", sender=None, date=DATE,
+            ), types.MessageService(
+                9, types.PeerChannel(456), DATE, types.MessageActionChannelCreate("Example"),
+            ))),
+        )
+        reader = TelegramParser(client)
+        posts = [post async for post in reader.posts(Source.parse("@example"))]
+        self.assertEqual(posts[0], POST)
+        self.assertEqual((posts[1].message_id, posts[1].task), (9, ""))
+        client.get_entity.assert_awaited_once_with("@example")
+
+    async def test_failure_falls_back_and_checkpoint_advances_only_on_complete_scan(self):
+        async def unavailable(_source):
+            async for post in stream(POST):
+                yield post
+            raise SourceUnavailable("history unavailable")
+
+        database = Mock(position=AsyncMock(return_value=0), save=AsyncMock(), advance=AsyncMock())
+        source = Source.parse("@example")
+        telegram = Mock(posts=unavailable)
+        browser = Mock(posts=Mock(side_effect=lambda source, reader: stream(POST)))
+        await collect_source(database, source, ("@alice",), telegram, browser)
+        browser.posts.assert_called_once_with(source, reader="preview")
+        database.advance.assert_awaited_once_with("preview", PEER, 10)
+
+        database.reset_mock()
+        database.position.return_value = 10
+        await collect_posts(database, "preview", stream(POST), ("@alice",))
+        database.save.assert_not_awaited()
+
+    async def test_service_stops_dispatcher_before_closing_bot_on_cancellation(self):
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        bot = Mock(me=AsyncMock(), context=Mock(return_value=AsyncMock()))
+
+        async def poll(*args, **kwargs):
+            started.set()
+            await stopped.wait()
+
+        async def stop_polling():
+            bot.context.return_value.__aexit__.assert_not_awaited()
+            stopped.set()
+
+        async def report(*args):
+            await asyncio.Event().wait()
+
+        dispatcher = Mock(start_polling=AsyncMock(side_effect=poll), stop_polling=AsyncMock(side_effect=stop_polling))
+        settings = Settings("1:dummy", "unused", 3600, (), (), None, None, "unused", None, None)
+        with patch("tg_clients_parser.main.Bot", return_value=bot), \
+                patch("tg_clients_parser.main.asyncpg.create_pool", return_value=AsyncMock()), \
+                patch.object(Database, "initialize", AsyncMock()), \
+                patch("tg_clients_parser.main.create_dispatcher", return_value=dispatcher), \
+                patch("tg_clients_parser.main.scheduled_reports", new=report):
+            task = asyncio.create_task(run(settings))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        dispatcher.stop_polling.assert_awaited_once()
+
+    async def test_scheduler_uses_configured_interval_and_repeats(self):
+        settings = SimpleNamespace(sources=(Source.parse("@example"),), recipients=(), interval_seconds=1800)
+        collect = AsyncMock()
+        with patch("tg_clients_parser.main.collect_source", collect), \
+                patch("tg_clients_parser.main.monotonic", return_value=0), \
+                patch("tg_clients_parser.main.asyncio.sleep", AsyncMock(side_effect=[None, asyncio.CancelledError])) as sleep:
+            with self.assertRaises(asyncio.CancelledError):
+                await scheduled_reports(Mock(), Mock(), settings, Mock(), Mock())
+        self.assertEqual(collect.await_count, 2)
+        self.assertEqual([call.args for call in sleep.await_args_list], [(1800,), (1800,)])
+
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL for PostgreSQL integration checks")
+class PostgreSQLTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        url = os.environ["TEST_DATABASE_URL"]
+        schema = "test_reports_" + uuid4().hex
+        admin = await asyncpg.connect(url)
+        self.addAsyncCleanup(admin.close)
+        await admin.execute(f"CREATE SCHEMA {schema}")
+        self.addAsyncCleanup(admin.execute, f"DROP SCHEMA {schema} CASCADE")
+        self.pool = await asyncpg.create_pool(url, min_size=1, max_size=3, server_settings={"search_path": schema})
+        self.addAsyncCleanup(self.pool.close)
+        self.database = Database(self.pool)
+        await self.database.initialize()
+
+    async def test_only_new_posts_queue_and_deliver_even_across_readers_and_restarts(self):
+        await asyncio.gather(
+            collect_posts(self.database, "telegram", stream(POST), ("@alice", "@bob")),
+            collect_posts(self.database, "preview", stream(POST), ("@alice", "@bob")),
+        )
+        await self.database.save(POST, ("@other",))
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM posts"), 1)
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM report_deliveries"), 2)
+        await self.database.register("@alice", 99)
+        await self.database.register("@bob", 100)
+
+        bot = Mock(
+            get_chat=AsyncMock(return_value=SimpleNamespace(type="private", username="imposter")),
+            send_message=AsyncMock(),
+        )
+        await deliver_recipient(bot, self.database, "@alice")
+        bot.send_message.assert_not_awaited()
+
+        bot.get_chat.return_value.username = "Alice"
+        bot.send_message.side_effect = TelegramNetworkError(method=SendMessage(chat_id=99, text="x"), message="test")
+        await deliver_recipient(bot, self.database, "@alice")
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM report_deliveries WHERE delivered_at IS NULL"), 2)
+
+        bot.send_message.side_effect = None
+        bot.send_message.reset_mock()
+        with patch("tg_clients_parser.tg.bot.asyncio.sleep", AsyncMock()):
+            await deliver_recipient(bot, Database(self.pool), "@alice")
+            await deliver_recipient(bot, Database(self.pool), "@alice")
+        bot.send_message.assert_awaited_once()
+        chat_id, report = bot.send_message.await_args.args
+        self.assertEqual(chat_id, 99)
+        self.assertIn("Нужен сайт", report)
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM report_deliveries WHERE delivered_at IS NULL"), 1)

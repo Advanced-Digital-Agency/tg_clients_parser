@@ -1,0 +1,128 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, aclosing
+from functools import partial
+import logging
+from time import monotonic
+
+from aiogram import Bot
+import asyncpg
+from telethon import TelegramClient
+
+from .config import Settings
+from .models import Post, Source, SourceUnavailable
+from .models.database import Database
+from .playwrite.parser import BrowserParser
+from .tg.bot import create_dispatcher, deliver_recipient
+from .tg.parser import TelegramParser
+
+LOG = logging.getLogger(__name__)
+
+
+async def collect_posts(
+    database: Database, reader: str, posts: AsyncIterator[Post], recipients: tuple[str, ...],
+) -> None:
+    newest = None
+    async with aclosing(posts):
+        async for post in posts:
+            if newest is None:
+                newest = post
+                position = await database.position(reader, post.peer_id)
+            if post.peer_id != newest.peer_id:
+                raise SourceUnavailable("Source changed during the scan")
+            if post.message_id <= position:
+                break
+            if post.task:
+                await database.save(post, recipients)
+    if newest is not None:
+        await database.advance(reader, newest.peer_id, newest.message_id)
+
+
+async def collect_source(
+    database: Database, source: Source, recipients: tuple[str, ...],
+    telegram: TelegramParser, browser: BrowserParser,
+) -> None:
+    readers = (
+        ("telegram", telegram.posts),
+        ("preview", partial(browser.posts, reader="preview")),
+        ("web", partial(browser.posts, reader="web")),
+    )
+    failures = []
+    for reader, read in readers:
+        try:
+            await collect_posts(database, reader, read(source), recipients)
+            return
+        except SourceUnavailable as exc:
+            failures.append(f"{reader} ({exc})")
+    LOG.warning("Could not read %s via %s", source.label, ", ".join(failures))
+
+
+async def scheduled_reports(
+    bot: Bot, database: Database, settings: Settings, telegram: TelegramParser, browser: BrowserParser,
+) -> None:
+    while True:
+        started = monotonic()
+        try:
+            for source in settings.sources:
+                await collect_source(database, source, settings.recipients, telegram, browser)
+            # Deliver independently so a blocked or slow recipient does not delay others.
+            results = await asyncio.gather(*(
+                deliver_recipient(bot, database, username) for username in settings.recipients
+            ), return_exceptions=True)
+            for username, result in zip(settings.recipients, results):
+                if isinstance(result, Exception):
+                    LOG.error("Delivery to %s failed (%s)", username, type(result).__name__)
+        except (asyncpg.PostgresError, OSError) as exc:
+            LOG.error("Report scan failed (%s); retrying on the next cycle", type(exc).__name__)
+        await asyncio.sleep(max(0, settings.interval_seconds - (monotonic() - started)))
+
+
+async def run(settings: Settings) -> None:
+    async with AsyncExitStack() as resources:
+        pool = await resources.enter_async_context(
+            asyncpg.create_pool(settings.database_url, min_size=1, max_size=5),
+        )
+        database = Database(pool)
+        await database.initialize()
+        bot = await resources.enter_async_context(Bot(settings.bot_token).context())
+        await bot.me()
+        client = None
+        if settings.api_id:
+            client = TelegramClient(
+                settings.session, settings.api_id, settings.api_hash, flood_sleep_threshold=0,
+            )
+            resources.push_async_callback(client.disconnect)
+
+        telegram = TelegramParser(client)
+        browser = BrowserParser(resources, settings.browser_profile, settings.browser_executable)
+        dispatcher = create_dispatcher(database, settings.recipients)
+        polling = asyncio.create_task(
+            dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False),
+        )
+        reporting = asyncio.create_task(scheduled_reports(bot, database, settings, telegram, browser))
+        try:
+            done, _ = await asyncio.wait((polling, reporting), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            reporting.cancel()
+            if not polling.done():
+                try:
+                    await dispatcher.stop_polling()
+                except RuntimeError:
+                    # Cancellation can arrive before the polling task starts.
+                    polling.cancel()
+            await asyncio.gather(polling, reporting, return_exceptions=True)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    asyncio.run(run(settings))
+
+
+if __name__ == "__main__":
+    main()
