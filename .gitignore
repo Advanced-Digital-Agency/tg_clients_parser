@@ -48,3 +48,7 @@ Thumbs.db
 # Testing / tooling
 # =====================
 .pytest_cache/
+
+# Local environment variables and verification logs
+.env
+ci-logs/

@@ -1,0 +1,78 @@
+import asyncio
+from collections.abc import Mapping
+import logging
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import CommandStart
+from aiogram.types import LinkPreviewOptions, Message
+
+from ..models.database import Database
+
+LOG = logging.getLogger(__name__)
+MOSCOW = ZoneInfo("Europe/Moscow")
+
+
+def create_dispatcher(database: Database, recipients: tuple[str, ...]) -> Dispatcher:
+    dispatcher = Dispatcher()
+
+    @dispatcher.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
+    async def register(message: Message) -> None:
+        user = message.from_user
+        if not user or not user.username:
+            return
+        username = "@" + user.username.lower()
+        if username in recipients:
+            await database.register(username, message.chat.id)
+            await message.answer("Вы подписаны на отчёты.")
+
+    return dispatcher
+
+
+def report_parts(row: Mapping) -> list[str]:
+    published = row["published_at"].astimezone(MOSCOW).strftime("%d.%m.%Y %H:%M:%S")
+    report = (
+        f"Имя клиента - {row['client_name']}\n"
+        f"Дата и время публикации - {published} (МСК)\n"
+        f"Задача - {row['task']}\n"
+        f"Источник - {row['source']}"
+    )
+    parts = []
+    start = length = 0
+    for index, character in enumerate(report):
+        units = 2 if ord(character) > 0xFFFF else 1
+        if length + units > 4096:
+            parts.append(report[start:index])
+            start, length = index, 0
+        length += units
+    parts.append(report[start:])
+    return parts
+
+
+async def deliver_recipient(bot: Bot, database: Database, username: str) -> None:
+    chat_id = await database.chat_id(username)
+    if chat_id is None:
+        return
+
+    while True:
+        try:
+            async with database.claim(username) as (connection, row):
+                if row is None:
+                    return
+                chat = await bot.get_chat(chat_id)
+                if chat.type != ChatType.PRIVATE or not chat.username or "@" + chat.username.lower() != username:
+                    LOG.warning("Recipient %s needs to register again with /start", username)
+                    return
+                parts = report_parts(row)
+                index = row["next_part"]
+                await bot.send_message(
+                    chat_id, parts[index], link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                await database.delivered(connection, username, row, complete=index == len(parts) - 1)
+        except TelegramAPIError as exc:
+            LOG.warning("Delivery to %s will be retried after %s", username, type(exc).__name__)
+            return
+        # The Bot API's default per-chat rate is approximately one message per second.
+        await asyncio.sleep(1.05)
