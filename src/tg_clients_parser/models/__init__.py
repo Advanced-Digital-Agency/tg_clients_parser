@@ -49,6 +49,7 @@ class Post:
     client_name: str
     task: str
     source: str
+    links: tuple[str, ...] = ()
 
 
 class SourceUnavailable(Exception):

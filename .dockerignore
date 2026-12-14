@@ -6,6 +6,7 @@
 *.session-journal
 *.log
 *.csv
+!telegram-communities-2026-12-14.csv
 *.xlsx
 data
 diagnostics

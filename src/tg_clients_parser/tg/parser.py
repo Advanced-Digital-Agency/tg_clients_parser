@@ -81,6 +81,8 @@ class TelegramParser:
                 yield Post(
                     peer_id, message.id, message.date, message.post_author or sender or chat.title,
                     text.strip() if isinstance(text, str) else "", link,
+                    tuple(entity.url for entity in getattr(message, "entities", None) or ()
+                          if isinstance(entity, types.MessageEntityTextUrl)),
                 )
         except (ValueError, OSError, errors.RPCError) as exc:
             raise SourceUnavailable(type(exc).__name__) from exc

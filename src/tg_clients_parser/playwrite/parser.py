@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing
@@ -19,9 +20,14 @@ class BrowserParser:
         self.profile = profile
         self.executable = executable
         self.playwright: Playwright | None = None
+        self.context_lock = asyncio.Lock()
         self.contexts: dict[str, BrowserContext] = {}
 
     async def context(self, reader: str) -> BrowserContext:
+        async with self.context_lock:
+            return await self._context(reader)
+
+    async def _context(self, reader: str) -> BrowserContext:
         if reader in self.contexts:
             return self.contexts[reader]
 
@@ -85,6 +91,7 @@ class BrowserParser:
                         link: date?.href,
                         author: (node.querySelector('.tgme_widget_message_signature') ||
                             node.querySelector('.tgme_widget_message_owner_name'))?.innerText,
+                        links: Array.from(node.querySelectorAll(".tgme_widget_message_text a"), a => a.href),
                         task: node.querySelector('.tgme_widget_message_text')?.innerText
                     };
                 })
@@ -104,6 +111,7 @@ class BrowserParser:
                 yield Post(
                     peer_id - 10**12, previous_id, datetime.fromisoformat(row["date"].replace("Z", "+00:00")),
                     row.get("author") or source.value, (row.get("task") or "").strip(), row["link"],
+                    tuple(row.get("links", [])),
                 )
 
             older = page.locator("link[rel=prev]")
@@ -161,6 +169,7 @@ class BrowserParser:
                     peer: Number(node.dataset.peerId),
                     date: Number(node.dataset.timestamp),
                     author: node.querySelector('.name:not(.forwarded-name)')?.innerText,
+                    links: Array.from(message?.querySelectorAll("a") || [], a => a.href),
                     task: message?.textContent
                 };
             })""")
@@ -182,6 +191,7 @@ class BrowserParser:
                 yield Post(
                     peer_id, message_id, datetime.fromtimestamp(row["date"], timezone.utc),
                     row.get("author") or title, (row.get("task") or "").strip(), link,
+                    tuple(row.get("links", [])),
                 )
 
             if not oldest_mid:
@@ -198,3 +208,18 @@ class BrowserParser:
                 if await scroll.evaluate("el => el.scrollTop > 1") or await page.locator(".is-connecting:visible").count():
                     raise SourceUnavailable("Telegram Web did not finish loading older history")
                 return
+
+    async def public_community(self, source: Source) -> bool:
+        """Groups may advertise membership even when history is unavailable."""
+        try:
+            page = await (await self.context("preview")).new_page()
+            try:
+                response = await page.goto(f"https://t.me/{source.username}", wait_until="domcontentloaded")
+                if not response or not response.ok or urlsplit(page.url).hostname != "t.me":
+                    return False
+                extra = await page.locator(".tgme_page_extra").all_inner_texts()
+                return any(word in text.lower() for text in extra for word in (" members", " subscribers"))
+            finally:
+                await page.close()
+        except Error:
+            return False

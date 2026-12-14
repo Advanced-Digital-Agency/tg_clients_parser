@@ -29,6 +29,9 @@ class Settings:
     session: str
     browser_profile: str | None
     browser_executable: str | None
+    queries: tuple[str, ...] = ()
+    directories: tuple[str, ...] = ()
+    catalog: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -59,4 +62,9 @@ class Settings:
             int(api_id) if api_id else None, api_hash,
             os.getenv("TG_SESSION", "tg_clients_parser"),
             os.getenv("TG_WEB_PROFILE"), os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"),
+            tuple(read_list("DISCOVERY_QUERIES")) if "DISCOVERY_QUERIES" in os.environ else (
+                "бизнес чат", "предприниматели", "фриланс заказы", "ищу подрядчика",
+            ),
+            tuple(read_list("DISCOVERY_PAGES")),
+            os.getenv("DISCOVERY_CSV", "telegram-communities-2026-12-14.csv"),
         )

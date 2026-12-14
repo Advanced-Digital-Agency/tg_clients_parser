@@ -11,6 +11,7 @@ WORKDIR /app
 # Install the service and its browser dependencies in one layer so that the
 # Chromium build always matches the installed Playwright version.
 COPY pyproject.toml README.md ./
+COPY telegram-communities-2026-12-14.csv ./
 COPY src ./src
 RUN pip install . \
     && python -m playwright install --with-deps chromium \
