@@ -22,9 +22,9 @@ from tg_clients_parser.config import Settings
 from tg_clients_parser.db import Database
 from tg_clients_parser.discovery import discover, seed
 from tg_clients_parser.tg.bot import MOSCOW, deliver_daily
-from tg_clients_parser.main import collect_posts, collect_source, monitor, run, scan_configured
+from tg_clients_parser.main import collect_posts, collect_source, monitor, run, scan_configured, wait_for_wakeup
 from tg_clients_parser.models import Post, Source, SourceUnavailable
-from tg_clients_parser.tg.bot import create_dispatcher, deliver_recipient, report_parts
+from tg_clients_parser.tg.bot import Trigger, create_dispatcher, deliver_recipient, report_parts
 from tg_clients_parser.tg.parser import TelegramParser
 
 DATE = datetime(2026, 1, 2, 22, 30, tzinfo=timezone.utc)
@@ -71,7 +71,9 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_allowlisted_private_start_registers(self):
         database = Mock(register=AsyncMock())
-        dispatcher = create_dispatcher(database, ("@alice",))
+        trigger = Trigger()
+        woken = trigger.channel()
+        dispatcher = create_dispatcher(database, ("@alice",), trigger)
         bot = Bot("123:dummy")
         bot.session = AsyncMock()
         async def send_start(username, chat_type="private"):
@@ -88,9 +90,11 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         await send_start("Alice", "group")
         database.register.assert_not_awaited()
         bot.session.assert_not_awaited()
+        self.assertFalse(woken.is_set())
         await send_start("ALICE")
         database.register.assert_awaited_once_with("@alice", 99)
         bot.session.assert_awaited_once()
+        self.assertTrue(woken.is_set())
 
     async def test_telegram_reads_standard_history_and_normalizes_channel_identity(self):
         client = Mock(
@@ -179,8 +183,8 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("tg_clients_parser.main.collect_source", collect), patch("tg_clients_parser.main.deliver_recipient", deliver):
             tasks = [
-                asyncio.create_task(scan_configured(AsyncMock(), settings, Mock(), Mock(), initial)),
-                asyncio.create_task(scheduled_reports(Mock(), AsyncMock(), settings, initial)),
+                asyncio.create_task(scan_configured(AsyncMock(), settings, Mock(), Mock(), initial, asyncio.Event())),
+                asyncio.create_task(scheduled_reports(Mock(), AsyncMock(), settings, initial, asyncio.Event())),
             ]
             try:
                 await asyncio.wait_for(rescanned.wait(), 2)
@@ -192,13 +196,24 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduler_uses_configured_interval_and_repeats(self):
         settings = SimpleNamespace(sources=(Source.parse("@example"),), recipients=(), interval_seconds=1800)
         collect = AsyncMock()
+        wait = AsyncMock(side_effect=[False, asyncio.CancelledError()])
         with patch("tg_clients_parser.main.collect_source", collect), \
                 patch("tg_clients_parser.main.monotonic", return_value=0), \
-                patch("tg_clients_parser.main.asyncio.sleep", AsyncMock(side_effect=[None, asyncio.CancelledError])) as sleep:
+                patch("tg_clients_parser.main.wait_for_wakeup", wait):
             with self.assertRaises(asyncio.CancelledError):
-                await scan_configured(AsyncMock(), settings, Mock(), Mock(), asyncio.Event())
+                await scan_configured(AsyncMock(), settings, Mock(), Mock(), asyncio.Event(), asyncio.Event())
         self.assertEqual(collect.await_count, 2)
-        self.assertEqual([call.args for call in sleep.await_args_list], [(1800,), (1800,)])
+        self.assertEqual([call.args[1] for call in wait.await_args_list], [1800, 1800])
+
+    async def test_start_wakes_every_worker_immediately(self):
+        trigger = Trigger()
+        channels = [trigger.channel(), trigger.channel()]
+        waiters = [asyncio.create_task(wait_for_wakeup(event, 3600)) for event in channels]
+        await asyncio.sleep(0)
+        trigger.set()
+        self.assertEqual(await asyncio.wait_for(asyncio.gather(*waiters), 2), [True, True])
+        self.assertTrue(all(not event.is_set() for event in channels))
+        self.assertFalse(await wait_for_wakeup(channels[0], 0.01))
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL for PostgreSQL integration checks")
@@ -266,9 +281,9 @@ class PostgreSQLTests(unittest.IsolatedAsyncioTestCase):
 
         browser = Mock(posts=lambda source, reader: posts(source), public_community=AsyncMock(return_value=False))
         telegram = Mock(client=None, posts=posts)
-        with patch("tg_clients_parser.main.asyncio.sleep", AsyncMock(side_effect=asyncio.CancelledError)):
+        with patch("tg_clients_parser.main.wait_for_wakeup", AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
-                await monitor(self.database, settings, telegram, browser)
+                await monitor(self.database, settings, telegram, browser, asyncio.Event())
         rows = await self.pool.fetch("SELECT source, reader FROM communities WHERE checked_at IS NOT NULL")
         self.assertEqual(dict(rows), {"@broken": None, "@example": "telegram", "@related": "telegram"})
         self.assertEqual(len(await self.database.communities.due(0, [])), 3)

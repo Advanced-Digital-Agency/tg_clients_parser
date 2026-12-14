@@ -15,7 +15,25 @@ LOG = logging.getLogger(__name__)
 MOSCOW = ZoneInfo("Europe/Moscow")
 
 
-def create_dispatcher(database: Database, recipients: tuple[str, ...]) -> Dispatcher:
+class Trigger:
+    """Wakes every worker loop when a recipient sends /start."""
+
+    def __init__(self) -> None:
+        self._events: list[asyncio.Event] = []
+
+    def channel(self) -> asyncio.Event:
+        event = asyncio.Event()
+        self._events.append(event)
+        return event
+
+    def set(self) -> None:
+        for event in self._events:
+            event.set()
+
+
+def create_dispatcher(
+    database: Database, recipients: tuple[str, ...], trigger: Trigger | None = None,
+) -> Dispatcher:
     dispatcher = Dispatcher()
 
     @dispatcher.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
@@ -26,7 +44,9 @@ def create_dispatcher(database: Database, recipients: tuple[str, ...]) -> Dispat
         username = "@" + user.username.lower()
         if username in recipients:
             await database.register(username, message.chat.id)
-            await message.answer("Вы подписаны на отчёты.")
+            if trigger is not None:
+                trigger.set()
+            await message.answer("Вы подписаны на отчёты. Поиск заказов запущен.")
 
     return dispatcher
 

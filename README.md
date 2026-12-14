@@ -29,9 +29,10 @@ export REPORT_FOR='["@pavel1711"]'
 `REPORT_FOR` is a JSON array and defaults to `[]`.
 `REPORT_FREQUENCY_HOUR` defaults to one hour and accepts a positive fractional
 value. Each recipient must send `/start` to the bot in a private chat so it
-can save their chat ID. The bot checks the current Telegram username before
-delivery. If a recipient changes their username, update the allowlist and have
-them send `/start` again.
+can save their chat ID. Sending `/start` also forces an immediate scan for new
+leads and delivery of queued reports instead of waiting for the next interval.
+The bot checks the current Telegram username before delivery. If a recipient
+changes their username, update the allowlist and have them send `/start` again.
 
 ### Telegram history session
 

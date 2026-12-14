@@ -15,7 +15,7 @@ from .db import Database
 from .discovery import discover, links, seed
 from .models import Post, Source, SourceUnavailable
 from .playwrite.parser import BrowserParser
-from .tg.bot import MOSCOW, create_dispatcher, deliver_daily, deliver_recipient
+from .tg.bot import MOSCOW, Trigger, create_dispatcher, deliver_daily, deliver_recipient
 from .tg.parser import TelegramParser
 
 LOG = logging.getLogger(__name__)
@@ -75,7 +75,17 @@ async def collect_source(
     LOG.warning("Could not read %s via %s", source.label, ", ".join(failures))
 
 
-async def scan_configured(database, settings, telegram, browser, initial_scan: asyncio.Event):
+async def wait_for_wakeup(trigger: asyncio.Event, timeout: float) -> bool:
+    """Wait for the interval, returning early when /start asks for an immediate pass."""
+    try:
+        await asyncio.wait_for(trigger.wait(), timeout)
+    except asyncio.TimeoutError:
+        return False
+    trigger.clear()
+    return True
+
+
+async def scan_configured(database, settings, telegram, browser, initial_scan: asyncio.Event, trigger: asyncio.Event):
     while True:
         started = monotonic()
         for source in settings.sources:
@@ -85,10 +95,12 @@ async def scan_configured(database, settings, telegram, browser, initial_scan: a
             except Exception:
                 LOG.exception("Configured source scan failed for %s", source.label)
         initial_scan.set()
-        await asyncio.sleep(max(0, settings.interval_seconds - (monotonic() - started)))
+        await wait_for_wakeup(trigger, max(0, settings.interval_seconds - (monotonic() - started)))
 
 
-async def scheduled_reports(bot: Bot, database: Database, settings: Settings, initial_scan: asyncio.Event) -> None:
+async def scheduled_reports(
+    bot: Bot, database: Database, settings: Settings, initial_scan: asyncio.Event, trigger: asyncio.Event,
+) -> None:
     await initial_scan.wait()
     while True:
         started = monotonic()
@@ -98,10 +110,10 @@ async def scheduled_reports(bot: Bot, database: Database, settings: Settings, in
         for username, result in zip(settings.recipients, results):
             if isinstance(result, Exception):
                 LOG.error("Delivery to %s failed (%s)", username, type(result).__name__)
-        await asyncio.sleep(max(0, settings.interval_seconds - (monotonic() - started)))
+        await wait_for_wakeup(trigger, max(0, settings.interval_seconds - (monotonic() - started)))
 
 
-async def monitor(database, settings, telegram, browser):
+async def monitor(database, settings, telegram, browser, trigger: asyncio.Event):
     seeded = False
     configured = [source.value for source in settings.sources]
     next_search = 0
@@ -115,7 +127,8 @@ async def monitor(database, settings, telegram, browser):
                 await discover(database, settings, telegram, browser)
             rows = await database.communities.due(settings.interval_seconds, configured)
             if not rows:
-                await asyncio.sleep(min(60, settings.interval_seconds))
+                if await wait_for_wakeup(trigger, min(60, settings.interval_seconds)):
+                    next_search = 0
             for row in rows:
                 value = row["source"]
                 reader = None
@@ -163,15 +176,21 @@ async def run(settings: Settings) -> None:
 
         telegram = TelegramParser(client)
         browser = BrowserParser(resources, settings.browser_profile, settings.browser_executable)
-        dispatcher = create_dispatcher(database, settings.recipients)
+        trigger = Trigger()
+        scan_trigger, report_trigger, monitor_trigger = (
+            trigger.channel(), trigger.channel(), trigger.channel(),
+        )
+        dispatcher = create_dispatcher(database, settings.recipients, trigger)
         polling = asyncio.create_task(
             dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False),
         )
         initial_scan = asyncio.Event()
         workers = (
-            asyncio.create_task(scan_configured(database, settings, telegram, browser, initial_scan)),
-            asyncio.create_task(scheduled_reports(bot, database, settings, initial_scan)),
-            asyncio.create_task(monitor(database, settings, telegram, browser)),
+            asyncio.create_task(
+                scan_configured(database, settings, telegram, browser, initial_scan, scan_trigger),
+            ),
+            asyncio.create_task(scheduled_reports(bot, database, settings, initial_scan, report_trigger)),
+            asyncio.create_task(monitor(database, settings, telegram, browser, monitor_trigger)),
             asyncio.create_task(daily_reports(bot, database, settings)),
         )
         try:
