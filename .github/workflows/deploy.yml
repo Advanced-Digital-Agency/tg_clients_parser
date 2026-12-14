@@ -93,16 +93,27 @@ jobs:
       - name: Install SSH key
         run: |
           mkdir -p ~/.ssh
-          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
+          # Secrets pasted from Windows often carry CRLF; normalize to LF.
+          printf '%s' "$SERVER_SSH_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          printf '\n' >> ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
+          # Fail fast with a clear message if the key is corrupt or
+          # passphrase-protected (CI needs a passphrase-less key).
+          ssh-keygen -y -P "" -f ~/.ssh/id_ed25519 > /dev/null \
+            || { echo "::error::SERVER_SSH_KEY is not a valid passphrase-less OpenSSH private key"; exit 1; }
           PORT="${SERVER_PORT:-22}"
           ssh-keyscan -p "$PORT" "$SERVER_HOST" >> ~/.ssh/known_hosts
+      - name: Ensure deploy directory exists
+        run: |
+          PORT="${SERVER_PORT:-22}"
+          ssh -o IdentitiesOnly=yes -p "$PORT" -i ~/.ssh/id_ed25519 "$SERVER_USER@$SERVER_HOST" \
+            "mkdir -p '$SERVER_PATH'"
       - name: Copy compose file to the server
         run: |
           PORT="${SERVER_PORT:-22}"
-          scp -P "$PORT" docker-compose.yml "$SERVER_USER@$SERVER_HOST:$SERVER_PATH/docker-compose.yml"
+          scp -o IdentitiesOnly=yes -P "$PORT" -i ~/.ssh/id_ed25519 docker-compose.yml "$SERVER_USER@$SERVER_HOST:$SERVER_PATH/docker-compose.yml"
       - name: Pull image and restart on the server
         run: |
           PORT="${SERVER_PORT:-22}"
-          ssh -p "$PORT" "$SERVER_USER@$SERVER_HOST" \
+          ssh -o IdentitiesOnly=yes -p "$PORT" -i ~/.ssh/id_ed25519 "$SERVER_USER@$SERVER_HOST" \
             "cd '$SERVER_PATH' && APP_IMAGE='$IMAGE' docker compose pull app && APP_IMAGE='$IMAGE' docker compose up -d && sleep 5 && docker compose ps"
