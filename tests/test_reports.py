@@ -2,7 +2,10 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 import os
+from tempfile import TemporaryDirectory
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -41,9 +44,12 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             "DATABASE_URL": "postgresql://test",
             "REPORT_FREQUENCY_HOUR": "0.5",
             "REPORT_FOR": '["@Alice", "@ALICE", "@bob"]',
-            "SOURCES": '["@Example", "https://t.me/s/example/10", "https://t.me/+invite"]',
+            "SOURCES": '["@ignored"]',
         }
-        with patch.dict(os.environ, values, clear=True):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, values, clear=True):
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps({"sources": ["@Example", "https://t.me/s/example/10", "https://t.me/+invite"]}))
+            os.environ["DISCOVERY_CONFIG"] = str(path)
             settings = Settings.from_env()
             self.assertEqual(settings.interval_seconds, 1800)
             self.assertEqual(settings.recipients, ("@alice", "@bob"))
@@ -210,14 +216,22 @@ class PostgreSQLTests(unittest.IsolatedAsyncioTestCase):
         await self.database.initialize()
 
     async def test_discovery_seeds_searches_and_revisits_stored_sources(self):
-        settings = Settings("1:dummy", "unused", 3600, (), (), None, None, "unused", None, None,
-                            queries=("jobs",), catalog="telegram-communities-2026-12-14.csv")
+        with patch.dict(os.environ, {"TG_BOT_SECRET_KEY": "1:dummy", "DATABASE_URL": "unused"}, clear=True):
+            settings = Settings.from_env()
+        self.assertEqual(len(settings.catalog), len({item["url"] for item in settings.catalog}))
+        self.assertTrue({"BY", "RU"} <= {item.get("country") for item in settings.catalog})
+        settings = replace(settings, queries=("jobs",), directories=())
         await self.database.save(POST, ())
         await seed(self.database, settings)
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM communities WHERE origin = 'regional'"), 28)
+        due = await self.database.communities.due(3600, ["@example"])
+        self.assertEqual({row["source"] for row in due[:28]}, {
+            Source.parse(item["url"]).value for item in settings.catalog if item.get("country")
+        })
         self.assertTrue(await self.pool.fetchval(
             "SELECT count(*) > 2500 FROM communities WHERE origin = 'catalog'"
         ))
-        await self.pool.execute("DELETE FROM communities WHERE origin = 'catalog'")
+        await self.pool.execute("DELETE FROM communities WHERE origin IN ('catalog', 'regional')")
         chat = types.Channel(id=123, title="Jobs", photo=types.ChatPhotoEmpty(), date=DATE, username="JobsChat")
         client = AsyncMock(return_value=SimpleNamespace(chats=[chat]))
         client.is_connected = Mock(return_value=True)

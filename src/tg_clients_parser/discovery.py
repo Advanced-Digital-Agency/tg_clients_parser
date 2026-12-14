@@ -1,8 +1,6 @@
 """Find public communities without joining invites encountered in untrusted content."""
 
-import csv
 import logging
-from pathlib import Path
 import re
 from urllib.parse import quote_plus
 
@@ -47,21 +45,19 @@ async def seed(database: Database, settings: Settings):
             candidates.update(links(row["task"]))
     await database.communities.add(existing, "posts")
     await database.communities.add(candidates, "post", False)
-    candidates.clear()
-    if settings.catalog:
-        try:
-            with Path(settings.catalog).open(encoding="utf-8-sig", newline="") as file:
-                known = set()
-                for row in csv.DictReader(file, delimiter=";"):
-                    names = links(row.get("Ссылка") or "t.me/" + (row.get("Username") or ""))
-                    if row.get("Тип") in {"channel", "group", "supergroup"}:
-                        known.update(names)
-                    else:
-                        candidates.update(names)
-                await database.communities.add(known, "catalog")
-                await database.communities.add(candidates, "catalog", False)
-        except (OSError, UnicodeError, csv.Error) as exc:
-            LOG.warning("Cannot read discovery catalog (%s)", type(exc).__name__)
+    # Regional entries enter the queue first, ahead of the unclassified pool.
+    regional, known, untyped = [], [], []
+    for item in settings.catalog:
+        value = Source.parse(item["url"]).value
+        if item.get("type") not in {"group", "supergroup", "channel"}:
+            untyped.append(value)
+        elif item.get("country") in {"BY", "RU"}:
+            regional.append(value)
+        else:
+            known.append(value)
+    await database.communities.add(regional, "regional")
+    await database.communities.add(known, "catalog")
+    await database.communities.add(untyped, "catalog", False)
 
 
 async def discover(database: Database, settings: Settings, telegram: TelegramParser, browser: BrowserParser):
