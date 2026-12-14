@@ -13,6 +13,7 @@ from telethon import TelegramClient
 from .config import Settings
 from .db import Database
 from .discovery import discover, links, seed
+from .filters import LeadFilter
 from .models import Post, Source, SourceUnavailable
 from .playwrite.parser import BrowserParser
 from .tg.bot import MOSCOW, Trigger, create_dispatcher, deliver_daily, deliver_recipient
@@ -23,9 +24,10 @@ LOG = logging.getLogger(__name__)
 
 async def collect_posts(
     database: Database, reader: str, posts: AsyncIterator[Post], recipients: tuple[str, ...],
-    automatic: bool = False,
+    automatic: bool = False, lead_filter: LeadFilter | None = None,
 ) -> None:
     seen = 0
+    filtered = 0
     newest = None
     async with aclosing(posts):
         async for post in posts:
@@ -39,19 +41,23 @@ async def collect_posts(
             candidates = links("\n".join((post.task, *post.links)))
             if candidates:
                 await database.communities.add(candidates, "post", False)
-            if post.task:
+            if post.task and (lead_filter is None or lead_filter.match(post.task)):
                 await database.save(post, recipients)
+            elif post.task:
+                filtered += 1
             seen += 1
             if automatic and not position and seen >= 30:
                 break
     if newest is not None:
         await database.advance(reader, newest.peer_id, newest.message_id)
+    if filtered:
+        LOG.debug("Filtered out %d irrelevant posts from %s", filtered, reader)
 
 
 async def collect_source(
     database: Database, source: Source, recipients: tuple[str, ...],
     telegram: TelegramParser, browser: BrowserParser,
-    automatic: bool = False, confirmed: bool = False,
+    automatic: bool = False, confirmed: bool = False, lead_filter: LeadFilter | None = None,
 ) -> str | None:
     readers = (
         ("telegram", telegram.posts),
@@ -66,7 +72,7 @@ async def collect_source(
             if not landing:
                 break
         try:
-            await collect_posts(database, reader, read(source), recipients, automatic)
+            await collect_posts(database, reader, read(source), recipients, automatic, lead_filter)
             return reader
         except SourceUnavailable as exc:
             failures.append(f"{reader} ({exc})")
@@ -86,11 +92,14 @@ async def wait_for_wakeup(trigger: asyncio.Event, timeout: float) -> bool:
 
 
 async def scan_configured(database, settings, telegram, browser, initial_scan: asyncio.Event, trigger: asyncio.Event):
+    lead_filter = getattr(settings, "lead_filter", None)
     while True:
         started = monotonic()
         for source in settings.sources:
             try:
-                reader = await collect_source(database, source, settings.recipients, telegram, browser)
+                reader = await collect_source(
+                    database, source, settings.recipients, telegram, browser, lead_filter=lead_filter,
+                )
                 await database.communities.checked(source.value, reader)
             except Exception:
                 LOG.exception("Configured source scan failed for %s", source.label)
@@ -102,10 +111,11 @@ async def scheduled_reports(
     bot: Bot, database: Database, settings: Settings, initial_scan: asyncio.Event, trigger: asyncio.Event,
 ) -> None:
     await initial_scan.wait()
+    lead_filter = getattr(settings, "lead_filter", None)
     while True:
         started = monotonic()
         results = await asyncio.gather(*(
-            deliver_recipient(bot, database, username) for username in settings.recipients
+            deliver_recipient(bot, database, username, lead_filter) for username in settings.recipients
         ), return_exceptions=True)
         for username, result in zip(settings.recipients, results):
             if isinstance(result, Exception):
@@ -116,6 +126,7 @@ async def scheduled_reports(
 async def monitor(database, settings, telegram, browser, trigger: asyncio.Event):
     seeded = False
     configured = [source.value for source in settings.sources]
+    lead_filter = getattr(settings, "lead_filter", None)
     next_search = 0
     while True:
         try:
@@ -136,7 +147,7 @@ async def monitor(database, settings, telegram, browser, trigger: asyncio.Event)
                     source = Source.parse(value)
                     reader = await collect_source(
                         database, source, settings.recipients, telegram, browser,
-                        automatic=True, confirmed=row["found_at"] is not None,
+                        automatic=True, confirmed=row["found_at"] is not None, lead_filter=lead_filter,
                     )
                 except Exception:
                     LOG.exception("Community scan failed")

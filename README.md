@@ -102,6 +102,39 @@ the next cycle, independently of other recipients. Already delivered parts are
 recorded in PostgreSQL. If the process loses its connection after Telegram
 accepts a send and before PostgreSQL records it, the pending part may be retried.
 
+### Relevance filter
+
+Every candidate post is checked before it is saved and again before a queued
+report is delivered. A post is reported only when it contains both:
+
+- a service from Ada's scope: landing pages, business and corporate websites,
+  online stores, AI and automation, bots, integrations, parsers, redesign and
+  related web work;
+- a demand signal such as `нужен`, `ищу`, `требуется`, `бюджет`, `ТЗ`,
+  `кто может` or `looking for`.
+
+Posts with stop terms are dropped: vacancies and resumes, tutorials and
+courses, GitHub/awesome link dumps, promo spam, competitor service offers and
+similar noise. The default lists live in
+[`filters.json`](src/tg_clients_parser/filters.json).
+
+To customize them, add a `filters` object to the discovery JSON selected by
+`DISCOVERY_CONFIG`. A specified list replaces the corresponding default list;
+omitted keys keep their defaults.
+
+```json
+{
+  "filters": {
+    "services": ["сайт", "лендинг", "интернет-магазин", "автоматизация"],
+    "intent": ["нужен", "ищу", "требуется", "бюджет"],
+    "exclude": ["вакансия", "курс по", "github.com"],
+    "providers": ["оказываю услуги"],
+    "min_score": 2,
+    "require_intent": true
+  }
+}
+```
+
 ## Tests
 
 ```bash

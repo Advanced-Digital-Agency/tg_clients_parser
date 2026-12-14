@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
 from pathlib import Path
 import re
 
+from .filters import LeadFilter
 from .models import Source
 
 
@@ -37,6 +38,7 @@ class Settings:
     queries: tuple[str, ...] = ()
     directories: tuple[str, ...] = ()
     catalog: tuple[dict, ...] = ()
+    lead_filter: LeadFilter = field(default_factory=LeadFilter)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -76,6 +78,7 @@ class Settings:
         ):
             raise ValueError("communities must contain public t.me URLs")
         sources = read_list("sources", config.get("sources", []))
+        lead_filter = LeadFilter.from_config(config.get("filters"))
 
         return cls(
             bot_token, database_url, interval, recipients,
@@ -86,4 +89,5 @@ class Settings:
             tuple(read_list("queries", config.get("queries", []))),
             tuple(read_list("pages", config.get("pages", []))),
             tuple(catalog),
+            lead_filter,
         )

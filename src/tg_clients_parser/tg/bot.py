@@ -9,6 +9,7 @@ from aiogram.filters import CommandStart
 from aiogram.types import LinkPreviewOptions, Message
 
 from ..db import Database, Delivery
+from ..filters import LeadFilter
 from ..models import Post
 
 LOG = logging.getLogger(__name__)
@@ -71,7 +72,9 @@ def report_parts(post: Post) -> list[str]:
     return parts
 
 
-async def deliver_recipient(bot: Bot, database: Database, username: str) -> None:
+async def deliver_recipient(
+    bot: Bot, database: Database, username: str, lead_filter: LeadFilter | None = None,
+) -> None:
     chat_id = await database.chat_id(username)
     if chat_id is None:
         return
@@ -81,6 +84,10 @@ async def deliver_recipient(bot: Bot, database: Database, username: str) -> None
             async with database.claim(username) as (connection, delivery):
                 if delivery is None:
                     return
+                if lead_filter is not None and not lead_filter.match(delivery.post.task):
+                    # Posts queued before the filter was enabled must not reach recipients.
+                    await database.delivered(connection, username, delivery, complete=True)
+                    continue
                 chat = await bot.get_chat(chat_id)
                 if chat.type != ChatType.PRIVATE or not chat.username or "@" + chat.username.lower() != username:
                     LOG.warning("Recipient %s needs to register again with /start", username)

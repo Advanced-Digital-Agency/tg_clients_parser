@@ -21,4 +21,4 @@ dependencies = [
 tg_clients_parser = "tg_clients_parser.main:main"
 
 [tool.setuptools.package-data]
-tg_clients_parser = ["discovery.json"]
+tg_clients_parser = ["discovery.json", "filters.json"]

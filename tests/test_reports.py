@@ -176,7 +176,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             delivering.set()
             await asyncio.Event().wait()
 
-        async def collect(*args):
+        async def collect(*args, **kwargs):
             if delivering.is_set():
                 rescanned.set()
             return "telegram"
@@ -275,7 +275,7 @@ class PostgreSQLTests(unittest.IsolatedAsyncioTestCase):
             if source.value == "@broken":
                 raise SourceUnavailable("no history")
             if source.value == "@example":
-                yield replace(POST, task="https://t.me/related")
+                yield replace(POST, task="Нужен сайт https://t.me/related")
             else:
                 yield replace(POST, peer_id=PEER - 1, source="https://t.me/related/10")
 
