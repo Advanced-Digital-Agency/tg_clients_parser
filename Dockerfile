@@ -8,6 +8,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# Playwright's bundled Node.js links against libatomic, which python:slim lacks.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install the service and its browser dependencies in one layer so that the
 # Chromium build always matches the installed Playwright version.
 COPY pyproject.toml README.md ./
