@@ -70,7 +70,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_only_allowlisted_private_start_registers(self):
-        database = Mock(register=AsyncMock())
+        database = Mock(register=AsyncMock(), chat_id=AsyncMock(return_value=None))
         trigger = Trigger()
         woken = trigger.channel()
         dispatcher = create_dispatcher(database, ("@alice",), trigger)
@@ -91,10 +91,16 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         database.register.assert_not_awaited()
         bot.session.assert_not_awaited()
         self.assertFalse(woken.is_set())
+        # The first /start only subscribes; it must not trigger anything.
         await send_start("ALICE")
         database.register.assert_awaited_once_with("@alice", 99)
         bot.session.assert_awaited_once()
+        self.assertFalse(woken.is_set())
+        # A later /start targets only this recipient.
+        database.chat_id.return_value = 99
+        await send_start("ALICE")
         self.assertTrue(woken.is_set())
+        self.assertEqual(trigger.take_targets(), ("@alice",))
 
     async def test_telegram_reads_standard_history_and_normalizes_channel_identity(self):
         client = Mock(
@@ -184,7 +190,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         with patch("tg_clients_parser.main.collect_source", collect), patch("tg_clients_parser.main.deliver_recipient", deliver):
             tasks = [
                 asyncio.create_task(scan_configured(AsyncMock(), settings, Mock(), Mock(), initial, asyncio.Event())),
-                asyncio.create_task(scheduled_reports(Mock(), AsyncMock(), settings, initial, asyncio.Event())),
+                asyncio.create_task(scheduled_reports(Mock(), AsyncMock(), settings, initial, Trigger())),
             ]
             try:
                 await asyncio.wait_for(rescanned.wait(), 2)
@@ -214,6 +220,41 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(asyncio.gather(*waiters), 2), [True, True])
         self.assertTrue(all(not event.is_set() for event in channels))
         self.assertFalse(await wait_for_wakeup(channels[0], 0.01))
+        self.assertIsNone(trigger.take_targets())  # bulk wakeup means everyone
+
+    async def test_start_delivers_only_to_the_sender(self):
+        from tg_clients_parser.main import scheduled_reports
+
+        settings = SimpleNamespace(recipients=("@alice", "@bob"), interval_seconds=3600)
+        trigger = Trigger()
+        initial = asyncio.Event()
+        initial.set()
+        delivered = []
+        calls = 0
+        parked = asyncio.Event()
+        personal = asyncio.Event()
+
+        async def deliver(bot, database, username, lead_filter=None):
+            nonlocal calls
+            calls += 1
+            delivered.append(username)
+            if calls == 2:
+                parked.set()
+            elif calls == 3:
+                personal.set()
+
+        with patch("tg_clients_parser.main.deliver_recipient", deliver), \
+                patch("tg_clients_parser.main.DELIVERY_PAUSE", 0):
+            task = asyncio.create_task(scheduled_reports(Mock(), AsyncMock(), settings, initial, trigger))
+            try:
+                await asyncio.wait_for(parked.wait(), 2)
+                delivered.clear()
+                trigger.set("@alice")
+                await asyncio.wait_for(personal.wait(), 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(delivered, ["@alice"])
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL for PostgreSQL integration checks")

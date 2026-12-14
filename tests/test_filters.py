@@ -46,18 +46,35 @@ class LeadFilterTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(self.lead_filter.match(text))
 
+    def test_promo_offers_and_editorial_posts_are_rejected(self):
+        # Real reports: a cold SEO outreach ad and a Google Discover article.
+        for text in (
+            "🚀 Want to elevate your online presence effortlessly? BLACKHATSEOEXPERT is here "
+            "to deliver top-tier, powerful content generation that boosts your rankings and "
+            "drives organic traffic! Why choose us? Our content is designed to outrank "
+            "competitors. Whether you need blog posts or website copy — we've got you covered. "
+            "Act now! Contact me today on WhatsApp or add me on Skype. Don't miss out on this "
+            "opportunity to dominate your niche. #SEOServices #BlackHatSEO",
+            "💠 Google Discover без персонализации: как работает SDK и управление трендами. "
+            "Технический разбор работы неперсонализированной ленты. Главные инсайты: "
+            "неперсонализированный Discover — основной источник трафика. Итоговый чек-лист: "
+            "что сделать после просмотра. Создайте систему правил вместо ТЗ.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self.lead_filter.match(text))
+
     def test_ada_services_with_a_demand_signal_are_accepted(self):
         for text in (
             "Нужен лендинг для стоматологии, бюджет 100к",
-            "Ищу разработчика интернет-магазина на WooCommerce",
-            "Нужна автоматизация в amoCRM и чат-бот для Telegram",
-            "Нужен парсер Avito и интеграция с CRM",
-            "Требуется сайт-визитка для автосервиса",
+            "Ищу разработчика интернет-магазина на WooCommerce, бюджет до 300к",
+            "Нужна автоматизация в amoCRM и чат-бот для Telegram, бюджет 150к",
+            "Нужен парсер Avito и интеграция с CRM, бюджет 80к",
+            "Требуется сайт-визитка для автосервиса, бюджет 50к",
             "Ищу подрядчика на лендинг, ТЗ готово",
-            "Кто может сверстать лендинг?",
-            "Кто делает корпоративные сайты? Подскажите студию",
-            "Ищу веб-студию для корпоративного сайта",
-            "Нужна нейросеть для генерации контента",
+            "Кто может сверстать лендинг? Бюджет 30к",
+            "Кто делает корпоративные сайты? Подскажите студию, бюджет 200к",
+            "Ищу веб-студию для корпоративного сайта, бюджет 200к",
+            "Нужна нейросеть для генерации контента, бюджет 100к",
             "Need a landing page for my course, budget 2000$",
         ):
             with self.subTest(text=text):
@@ -65,19 +82,46 @@ class LeadFilterTests(unittest.TestCase):
 
     def test_client_business_wording_is_not_a_stop_word(self):
         for text in (
-            "Нужен сайт для онлайн-курса по Python",
-            "Нужен лендинг для конференции",
-            "Нужен сайт с нуля",
-            "Нужен готовый сайт",
+            "Нужен сайт для онлайн-курса по Python, бюджет 100к",
+            "Нужен лендинг для конференции, бюджет 60к",
+            "Нужен сайт с нуля, бюджет 80к",
+            "Нужен готовый сайт, бюджет 50к",
+            "Нужен лендинг для вебинара, бюджет 40к",
+            "Нужен лендинг для подкаста, бюджет 40к",
+            "Нужен сайт для новостного портала, бюджет 120к",
+            "We offer consulting services and need a website for our team, budget $3000",
         ):
             with self.subTest(text=text):
                 self.assertTrue(self.lead_filter.match(text))
 
+    def test_guides_without_a_clear_request_are_rejected(self):
+        # A library overview: services are talked *about*, never requested.
+        # Guides are caught by editorial markers and the length cap, not by
+        # demanding a price (clients often do not know it yet).
+        for text in (
+            "asyncssh - асинхронный ssh клиент. Если вы будете искать альтернативу "
+            "paramiko, то наткнетесь на asyncssh. Посмотрим примеры: обычный клиент, "
+            "порт-форвардинг, sftp. Документация | Github | PyPi #библиотека",
+            "Зачем нужен API и как он работает: разбираем примеры автоматизации через API.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self.lead_filter.match(text))
+
+    def test_clear_requests_without_a_price_are_accepted(self):
+        # Default: no budget/spec required — a clear request is enough.
+        self.assertTrue(self.lead_filter.match("Нужен сайт для стоматологии"))
+        self.assertTrue(self.lead_filter.match("Ищу разработчика лендинга, есть ТЗ"))
+        # Strict mode is opt-in.
+        strict = LeadFilter(require_budget=True)
+        self.assertFalse(strict.match("Нужен сайт для стоматологии"))
+        self.assertTrue(strict.match("Нужен сайт для стоматологии, бюджет 100к"))
+
     def test_result_explains_why_a_post_matched(self):
-        result = self.lead_filter.evaluate("Нужен лендинг для стоматологии")
+        result = self.lead_filter.evaluate("Нужен лендинг для стоматологии, бюджет 100к")
         self.assertTrue(result.matched)
         self.assertEqual(result.services, ("лендинг",))
         self.assertEqual(result.intents, ("нуж",))
+        self.assertEqual(result.budgets, ("бюджет",))
         self.assertEqual(result.excluded, ())
         self.assertEqual(result.providers, ())
 
@@ -86,6 +130,7 @@ class LeadFilterTests(unittest.TestCase):
             "services": ["сайт"],
             "intent": ["нужен"],
             "min_score": 2,
+            "require_budget": False,
         })
         self.assertTrue(lead_filter.match("Нужен сайт"))
         self.assertFalse(lead_filter.match("Нужен парсер"))
@@ -96,6 +141,8 @@ class LeadFilterTests(unittest.TestCase):
             LeadFilter.from_config({"min_score": 0})
         with self.assertRaisesRegex(ValueError, "require_intent"):
             LeadFilter.from_config({"require_intent": "yes"})
+        with self.assertRaisesRegex(ValueError, "require_budget"):
+            LeadFilter.from_config({"require_budget": "yes"})
         with self.assertRaisesRegex(ValueError, "services"):
             LeadFilter.from_config({"services": "сайт"})
 
@@ -113,7 +160,7 @@ class LeadFilterTests(unittest.TestCase):
             }), encoding="utf-8")
             os.environ["DISCOVERY_CONFIG"] = str(path)
             settings = Settings.from_env()
-            self.assertTrue(settings.lead_filter.match("Нужен лендинг"))
+            self.assertTrue(settings.lead_filter.match("Нужен лендинг, бюджет 100к"))
             self.assertFalse(settings.lead_filter.match("Нужен сайт"))
 
 
@@ -126,7 +173,7 @@ class FilterIntegrationTests(unittest.IsolatedAsyncioTestCase):
             communities=Mock(add=AsyncMock()),
         )
         junk = replace(POST, message_id=11, task="https://github.com/shahraizali/awesome-django")
-        lead = replace(POST, message_id=12, task="Нужен лендинг для стоматологии")
+        lead = replace(POST, message_id=12, task="Нужен лендинг для стоматологии, бюджет 100к")
         await collect_posts(
             database, "preview", stream(junk, lead), ("@alice",), lead_filter=LeadFilter(),
         )

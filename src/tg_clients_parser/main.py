@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 import logging
 from time import monotonic
@@ -16,7 +16,7 @@ from .discovery import discover, links, seed
 from .filters import LeadFilter
 from .models import Post, Source, SourceUnavailable
 from .playwrite.parser import BrowserParser
-from .tg.bot import MOSCOW, Trigger, create_dispatcher, deliver_daily, deliver_recipient
+from .tg.bot import DELIVERY_PAUSE, MOSCOW, Trigger, create_dispatcher, deliver_daily, deliver_recipient
 from .tg.parser import TelegramParser
 
 LOG = logging.getLogger(__name__)
@@ -108,19 +108,34 @@ async def scan_configured(database, settings, telegram, browser, initial_scan: a
 
 
 async def scheduled_reports(
-    bot: Bot, database: Database, settings: Settings, initial_scan: asyncio.Event, trigger: asyncio.Event,
+    bot: Bot, database: Database, settings: Settings, initial_scan: asyncio.Event, trigger: Trigger,
 ) -> None:
     await initial_scan.wait()
     lead_filter = getattr(settings, "lead_filter", None)
+    report_event = trigger.report_channel()
+    targets = settings.recipients
     while True:
         started = monotonic()
-        results = await asyncio.gather(*(
-            deliver_recipient(bot, database, username, lead_filter) for username in settings.recipients
-        ), return_exceptions=True)
-        for username, result in zip(settings.recipients, results):
-            if isinstance(result, Exception):
-                LOG.error("Delivery to %s failed (%s)", username, type(result).__name__)
-        await wait_for_wakeup(trigger, max(0, settings.interval_seconds - (monotonic() - started)))
+        # Sequential, one recipient at a time: deliver_recipient() already
+        # pauses between messages, and the pause between recipients keeps
+        # the Bot API and the server from being flooded.
+        for index, username in enumerate(targets):
+            try:
+                await deliver_recipient(bot, database, username, lead_filter)
+            except Exception:
+                LOG.error("Delivery to %s failed", username, exc_info=True)
+            if index < len(targets) - 1:
+                await asyncio.sleep(DELIVERY_PAUSE)
+        woken = await wait_for_wakeup(
+            report_event, max(0, settings.interval_seconds - (monotonic() - started)),
+        )
+        if woken:
+            # A personal /start delivers only to its sender; a bulk wakeup
+            # (take_targets() is None) and the plain interval go to everyone.
+            requested = trigger.take_targets()
+            targets = settings.recipients if requested is None else requested
+        else:
+            targets = settings.recipients
 
 
 async def monitor(database, settings, telegram, browser, trigger: asyncio.Event):
@@ -158,15 +173,38 @@ async def monitor(database, settings, telegram, browser, trigger: asyncio.Event)
 
 
 async def daily_reports(bot, database, settings):
+    """Daily summary at 17:00 Moscow time for every recipient, 2 s apart.
+
+    ``deliver_daily(..., today)`` sends summaries for days *before* ``today``
+    (see ``communities.daily_part``), so handing it today at 17:00 reports
+    complete previous days — communities found later today are picked up
+    tomorrow instead of being silently dropped.
+    """
+    sent_on = None
     while True:
-        today = datetime.now(MOSCOW).date()
-        results = await asyncio.gather(*(
-            deliver_daily(bot, database, username, today) for username in settings.recipients
-        ), return_exceptions=True)
-        for username, result in zip(settings.recipients, results):
-            if isinstance(result, Exception):
-                LOG.error("Daily delivery to %s failed (%s)", username, type(result).__name__)
-        await asyncio.sleep(60)
+        now = datetime.now(MOSCOW)
+        today = now.date()
+        run_at = now.replace(hour=17, minute=0, second=0, microsecond=0)
+        if now < run_at:
+            await asyncio.sleep((run_at - now).total_seconds())
+            continue
+        if sent_on == today:
+            await asyncio.sleep((run_at + timedelta(days=1) - now).total_seconds())
+            continue
+        failed = False
+        for index, username in enumerate(settings.recipients):
+            try:
+                await deliver_daily(bot, database, username, today)
+            except Exception:
+                failed = True
+                LOG.error("Daily delivery to %s failed", username, exc_info=True)
+            if index < len(settings.recipients) - 1:
+                await asyncio.sleep(DELIVERY_PAUSE)
+        if failed:
+            # daily_part() is idempotent per day-part; retry shortly.
+            await asyncio.sleep(60)
+        else:
+            sent_on = today
 
 
 async def run(settings: Settings) -> None:
@@ -188,9 +226,7 @@ async def run(settings: Settings) -> None:
         telegram = TelegramParser(client)
         browser = BrowserParser(resources, settings.browser_profile, settings.browser_executable)
         trigger = Trigger()
-        scan_trigger, report_trigger, monitor_trigger = (
-            trigger.channel(), trigger.channel(), trigger.channel(),
-        )
+        scan_trigger, monitor_trigger = trigger.channel(), trigger.channel()
         dispatcher = create_dispatcher(database, settings.recipients, trigger)
         polling = asyncio.create_task(
             dispatcher.start_polling(bot, handle_as_tasks=False, close_bot_session=False),
@@ -200,7 +236,7 @@ async def run(settings: Settings) -> None:
             asyncio.create_task(
                 scan_configured(database, settings, telegram, browser, initial_scan, scan_trigger),
             ),
-            asyncio.create_task(scheduled_reports(bot, database, settings, initial_scan, report_trigger)),
+            asyncio.create_task(scheduled_reports(bot, database, settings, initial_scan, trigger)),
             asyncio.create_task(monitor(database, settings, telegram, browser, monitor_trigger)),
             asyncio.create_task(daily_reports(bot, database, settings)),
         )

@@ -20,7 +20,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: tg_clients_parser:latest
+    # Local builds use the default GHCR name; CI deploys set APP_IMAGE to the
+    # exact sha tag pushed to the registry (see .github/workflows/deploy.yml).
+    image: ${APP_IMAGE:-ghcr.io/advanced-digital-agency/tg_clients_parser:latest}
     restart: unless-stopped
     init: true
     # Chromium crashes with the default 64 MB /dev/shm.

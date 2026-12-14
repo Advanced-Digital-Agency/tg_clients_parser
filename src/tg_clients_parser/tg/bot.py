@@ -16,20 +16,54 @@ LOG = logging.getLogger(__name__)
 MOSCOW = ZoneInfo("Europe/Moscow")
 
 
+DELIVERY_PAUSE = 2.0
+
+
 class Trigger:
-    """Wakes every worker loop when a recipient sends /start."""
+    """Wakeups for the worker loops.
+
+    ``channel()`` events wake on any recipient's /start (rescan). The report
+    worker uses ``report_channel()``: it wakes too, but ``take_targets()``
+    tells it *which* recipients asked, so a personal /start delivers only to
+    them instead of everyone. ``set()`` without a username means "everyone".
+    """
 
     def __init__(self) -> None:
-        self._events: list[asyncio.Event] = []
+        self._channels: list[asyncio.Event] = []
+        self._report_channels: list[asyncio.Event] = []
+        self._pending: set[str] = set()
+        self._everyone = False
 
     def channel(self) -> asyncio.Event:
         event = asyncio.Event()
-        self._events.append(event)
+        self._channels.append(event)
         return event
 
-    def set(self) -> None:
-        for event in self._events:
+    def report_channel(self) -> asyncio.Event:
+        event = asyncio.Event()
+        self._report_channels.append(event)
+        return event
+
+    def set(self, username: str | None = None) -> None:
+        if username is None:
+            self._everyone = True
+        else:
+            self._pending.add(username.lower())
+        for event in [*self._channels, *self._report_channels]:
             event.set()
+
+    def set_all(self) -> None:
+        self.set()
+
+    def take_targets(self) -> tuple[str, ...] | None:
+        """Recipients pending a personal delivery, or None for everyone."""
+        if self._everyone:
+            self._everyone = False
+            self._pending.clear()
+            return None
+        targets = tuple(sorted(self._pending))
+        self._pending.clear()
+        return targets
 
 
 def create_dispatcher(
@@ -44,10 +78,14 @@ def create_dispatcher(
             return
         username = "@" + user.username.lower()
         if username in recipients:
+            is_new = await database.chat_id(username) is None
             await database.register(username, message.chat.id)
-            if trigger is not None:
-                trigger.set()
-            await message.answer("Вы подписаны на отчёты. Поиск заказов запущен.")
+            if is_new:
+                await message.answer("Вы подписаны на отчёты. Результаты поиска придут автоматически.")
+            else:
+                await message.answer("Запускаю поиск для вас.")
+                if trigger is not None:
+                    trigger.set(username)
 
     return dispatcher
 
@@ -101,8 +139,8 @@ async def deliver_recipient(
         except TelegramAPIError as exc:
             LOG.warning("Delivery to %s will be retried after %s", username, type(exc).__name__)
             return
-        # The Bot API's default per-chat rate is approximately one message per second.
-        await asyncio.sleep(1.05)
+        # One message per second per chat is the Bot API limit; 2 s tolerates clocks and jitter.
+        await asyncio.sleep(DELIVERY_PAUSE)
 
 
 async def deliver_daily(bot: Bot, database: Database, username: str, today) -> None:
@@ -118,4 +156,4 @@ async def deliver_daily(bot: Bot, database: Database, username: str, today) -> N
         await bot.send_message(chat_id, text, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
     while await database.communities.daily_part(username, today, send):
-        await asyncio.sleep(1.05)
+        await asyncio.sleep(DELIVERY_PAUSE)

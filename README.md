@@ -28,11 +28,14 @@ export REPORT_FOR='["@pavel1711"]'
 
 `REPORT_FOR` is a JSON array and defaults to `[]`.
 `REPORT_FREQUENCY_HOUR` defaults to one hour and accepts a positive fractional
-value. Each recipient must send `/start` to the bot in a private chat so it
-can save their chat ID. Sending `/start` also forces an immediate scan for new
-leads and delivery of queued reports instead of waiting for the next interval.
-The bot checks the current Telegram username before delivery. If a recipient
-changes their username, update the allowlist and have them send `/start` again.
+value. The first `/start` from a recipient only subscribes them (saves their
+chat ID). A later `/start` from the same recipient forces an immediate scan
+and delivers that recipient's queued reports only — other recipients are not
+disturbed until the next scheduled pass. The bot checks the current Telegram
+username before delivery. If a recipient changes their username, update the
+allowlist and have them send `/start` again. Deliveries pause for two seconds
+between messages and between recipients so the Bot API and the server are not
+flooded.
 
 ### Telegram history session
 
@@ -110,12 +113,20 @@ report is delivered. A post is reported only when it contains both:
 - a service from Ada's scope: landing pages, business and corporate websites,
   online stores, AI and automation, bots, integrations, parsers, redesign and
   related web work;
-- a demand signal such as `нужен`, `ищу`, `требуется`, `бюджет`, `ТЗ`,
-  `кто может` or `looking for`.
+- a clear demand signal such as `нужен`, `ищу`, `требуется`, `кто может` or
+  `looking for`.
+
+A budget/price (`бюджет`, `стоимость`, `$`…) or a ready spec (`техзадание`,
+`тз есть`, `бриф`) counts as a concreteness signal in the result, but is
+**not** required by default: many clients do not know the price yet and specs
+are subjective. Set `"require_budget": true` in the filters to additionally
+demand one of them. Guides talking *about* a service are dropped by the stop
+list (editorial markers, library/docs links), the length cap and the missing
+demand signal.
 
 Posts with stop terms are dropped: vacancies and resumes, tutorials and
-courses, GitHub/awesome link dumps, promo spam, competitor service offers and
-similar noise. The default lists live in
+courses, GitHub/awesome link dumps, promo spam, competitor service offers,
+analytical or news articles and similar noise. The default lists live in
 [`filters.json`](src/tg_clients_parser/filters.json).
 
 To customize them, add a `filters` object to the discovery JSON selected by
@@ -126,14 +137,40 @@ omitted keys keep their defaults.
 {
   "filters": {
     "services": ["сайт", "лендинг", "интернет-магазин", "автоматизация"],
-    "intent": ["нужен", "ищу", "требуется", "бюджет"],
+    "intent": ["нужен", "ищу", "требуется", "кто может"],
+    "budget": ["бюджет", "стоимость", "$"],
+    "spec": ["техзадание", "тз есть", "бриф"],
     "exclude": ["вакансия", "курс по", "github.com"],
     "providers": ["оказываю услуги"],
     "min_score": 2,
-    "require_intent": true
+    "require_intent": true,
+    "require_budget": false
   }
 }
 ```
+
+## Deployment (GitHub Actions)
+
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) runs the tests
+on every push and pull request. On `main` it additionally builds the Docker
+image, pushes it to GHCR as
+`ghcr.io/advanced-digital-agency/tg_clients_parser:sha-<commit>` (plus
+`:latest`), copies `docker-compose.yml` to the server and restarts the app
+with that exact image (`docker compose pull` + `up -d`). Rollback is just
+redeploying the previous sha tag.
+
+One-time setup:
+
+- Repository **variables**: `SERVER_HOST`, `SERVER_USER`, `SERVER_PATH`
+  (directory holding `docker-compose.yml` and `.env`), and optionally
+  `SERVER_PORT` (defaults to 22). The workflow also accepts them as secrets.
+- Repository **secret**: `SERVER_SSH_KEY` — the private key whose public half
+  is in the server's `authorized_keys`. Keep it a secret, not a variable:
+  variables are visible to everyone with repo access and are not masked in
+  logs. (A `vars.SERVER_SSH_KEY` fallback exists, but do not rely on it.)
+- On the server: Docker with the Compose plugin, a `.env` next to the
+  compose file, and — while the GHCR package is private — a one-time
+  `docker login ghcr.io` with a token that has `read:packages`.
 
 ## Tests
 
@@ -194,8 +231,8 @@ per source and then reads to its checkpoint. Configured sources retain full
 history scanning. **Each new text post still queues a separate notification**,
 so importing a large catalog can create a large delivery queue.
 
-The bot sends each registered recipient a separate summary after Moscow
-midnight for the previous calendar day, including empty days. It lists newly
+The bot sends each registered recipient a separate summary at 17:00 Moscow
+time for the previous calendar day, including empty days. It lists newly
 recorded communities, including initial imports. Untyped catalog entries and
 links need confirmation first. A group membership count can confirm a public
 group even when history is inaccessible (`reader = 'landing'`). Pending daily

@@ -50,6 +50,8 @@ class Communities:
             if not progress:
                 return False
             day, last = progress
+            # The daily summary reports on the previous Moscow day and advances
+            # strictly one day at a time; see daily_reports().
             rows = await conn.fetch(
                 """SELECT source FROM communities
                    WHERE found_at >= $1::date::timestamp AT TIME ZONE 'Europe/Moscow'

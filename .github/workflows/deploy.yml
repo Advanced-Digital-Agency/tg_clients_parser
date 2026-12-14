@@ -1,0 +1,108 @@
+name: CI/CD
+
+# Tests on every push/PR; on main the image is built, pushed to GHCR and
+# deployed to the server over SSH (docker compose pull + up).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: python -m pip install .
+      - name: Run tests
+        run: python -m unittest discover -s tests
+
+  build:
+    name: Build image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build image (push on main)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ghcr.io/advanced-digital-agency/tg_clients_parser:sha-${{ github.sha }}
+            ghcr.io/advanced-digital-agency/tg_clients_parser:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Non-sensitive settings live in repository Variables (vars.*);
+      # fall back to Secrets if they were defined there instead.
+      SERVER_HOST: ${{ vars.SERVER_HOST || secrets.SERVER_HOST }}
+      SERVER_USER: ${{ vars.SERVER_USER || secrets.SERVER_USER }}
+      SERVER_PATH: ${{ vars.SERVER_PATH || secrets.SERVER_PATH }}
+      SERVER_PORT: ${{ vars.SERVER_PORT || secrets.SERVER_PORT }}
+      # The private key should be a Secret; vars.* is only a fallback.
+      SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY || vars.SERVER_SSH_KEY }}
+      IMAGE: ghcr.io/advanced-digital-agency/tg_clients_parser:sha-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check deploy secrets
+        run: |
+          missing=0
+          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_PATH; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Secret $name is not set"
+              missing=1
+            fi
+          done
+          exit $missing
+      - name: Install SSH key
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          PORT="${SERVER_PORT:-22}"
+          ssh-keyscan -p "$PORT" "$SERVER_HOST" >> ~/.ssh/known_hosts
+      - name: Copy compose file to the server
+        run: |
+          PORT="${SERVER_PORT:-22}"
+          scp -P "$PORT" docker-compose.yml "$SERVER_USER@$SERVER_HOST:$SERVER_PATH/docker-compose.yml"
+      - name: Pull image and restart on the server
+        run: |
+          PORT="${SERVER_PORT:-22}"
+          ssh -p "$PORT" "$SERVER_USER@$SERVER_HOST" \
+            "cd '$SERVER_PATH' && APP_IMAGE='$IMAGE' docker compose pull app && APP_IMAGE='$IMAGE' docker compose up -d && sleep 5 && docker compose ps"
