@@ -120,3 +120,37 @@ exercise the full service against a local Bot API fixture.
 ## Документация
 
 - [Конфигурация на русском](docs/ru/configuration.md)
+
+## Automatic discovery
+
+The agent runs with an empty `SOURCES` list. At startup it imports the repository
+CSV (also copied into the Docker image), configured sources and sources and links
+from stored posts. An authorized Telethon session adds public dialogs and global
+search results. The browser reads configured public directories independently.
+Both readers follow public Telegram links in posts, including embedded links.
+Invites in discovered content are ignored. Only configure private sources you
+intend the account to access.
+
+| Setting | Default and behavior |
+| --- | --- |
+| `DISCOVERY_CSV` | `telegram-communities-2026-12-14.csv` in the working directory. Set an absolute path for other installations, or an empty string to skip. |
+| `DISCOVERY_QUERIES` | JSON array defaulting to `["бизнес чат","предприниматели","фриланс заказы","ищу подрядчика"]`. |
+| `DISCOVERY_PAGES` | JSON array of HTTPS pages, default `[]`. A literal `{query}` expands once per URL-encoded search term. Pages must expose links or text without JavaScript. |
+
+PostgreSQL retains sources across restarts and configuration changes. To load
+additional public communities directly, use canonical lowercase handles, e.g.
+`INSERT INTO communities (source) VALUES ('@example') ON CONFLICT DO NOTHING;`.
+The worker takes the oldest 50 due entries at a time. Each becomes eligible
+again after `REPORT_FREQUENCY_HOUR`, even on failure. Large catalogs take
+longer to cycle. A new automatic reader starts with up to 30 recent messages
+per source and then reads to its checkpoint. Configured sources retain full
+history scanning. **Each new text post still queues a separate notification**,
+so importing a large catalog can create a large delivery queue.
+
+The bot sends each registered recipient a separate summary after Moscow
+midnight for the previous calendar day, including empty days. It lists newly
+recorded communities, including initial imports. Untyped catalog entries and
+links need confirmation first. A group membership count can confirm a public
+group even when history is inaccessible (`reader = 'landing'`). Pending daily
+parts resume after failures or restarts. Telegram access, search coverage and
+page visibility limit what the agent can discover and read.
