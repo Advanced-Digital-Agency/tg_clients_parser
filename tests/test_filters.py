@@ -29,6 +29,37 @@ class LeadFilterTests(unittest.TestCase):
     def setUp(self):
         self.lead_filter = LeadFilter()
 
+    def test_articles_and_url_tokens_are_not_requests(self):
+        article = (
+            "ИИС-3: что это, как работает, как открыть, условия | РБК Инвестиции\n"
+            "https://www.rbc.ru/quote/news/article/659e5c1e9a794779c7f1fbac"
+        )
+        result = self.lead_filter.evaluate(article)
+        self.assertFalse(result.matched)
+        self.assertFalse(result.services)
+        self.assertFalse(result.intents)
+        for text in (
+            "ИИС-3: условия https://www.rbc.ru/quote/news/article/123",
+            "Новости сайта https://example.org/quote/news",
+            "Нужен ли сайт малому бизнесу?",
+            "Почему бизнесу нужен интернет-магазин",
+            "Как заказать сайт и не переплатить",
+            "Ищу информацию про ИИС",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self.lead_filter.match(text))
+
+    def test_orders_with_references(self):
+        for text in (
+            "Нужен интернет-магазин как https://example.org/news",
+            "Хочу заказать сайт для магазина",
+            "Надо сделать магазин на Shopify",
+            "Нужен ИИ для обработки заявок",
+            "Нужен личный кабинет для клиентов",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(self.lead_filter.match(text))
+
     def test_junk_and_irrelevant_posts_are_rejected(self):
         for text in (
             "https://github.com/shahraizali/awesome-django",
