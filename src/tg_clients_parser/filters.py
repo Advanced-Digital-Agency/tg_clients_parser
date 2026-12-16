@@ -41,9 +41,12 @@ def _compile(term: str) -> re.Pattern[str]:
     if not normalized:
         raise ValueError("Filter terms must not be empty")
     left = r"(?<![a-zа-я0-9])"
-    # Short Latin terms such as "ai", "crm" and "job" must be whole words,
-    # otherwise "ai" would match "said" and "job" would match "jobless".
-    right = r"(?![a-zа-я0-9])" if normalized == "ии" or normalized.endswith(" ли") or re.fullmatch(r"[a-z]{1,3}", normalized) else ""
+    # Keep ИИ distinct from ИИС and "нужен ли" from "нужен личный кабинет".
+    whole_word = (
+        normalized == "ии" or normalized.endswith(" ли")
+        or re.fullmatch(r"[a-z]{1,3}", normalized)
+    )
+    right = r"(?![a-zа-я0-9])" if whole_word else ""
     return re.compile(left + re.escape(normalized) + right)
 
 
