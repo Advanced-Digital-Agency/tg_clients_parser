@@ -113,6 +113,13 @@ async def scheduled_reports(
     await initial_scan.wait()
     lead_filter = getattr(settings, "lead_filter", None)
     report_event = trigger.report_channel()
+    allowed_usernames = None
+    # Invites and titles can resolve to unrelated-looking public permalinks.
+    if getattr(settings, "catalog_only", False) and all(
+        source.value.startswith("@") for source in settings.sources
+    ):
+        allowed_usernames = {Source.parse(item["url"]).username for item in settings.catalog}
+        allowed_usernames.update(source.username for source in settings.sources)
     targets = settings.recipients
     while True:
         started = monotonic()
@@ -121,7 +128,7 @@ async def scheduled_reports(
         # the Bot API and the server from being flooded.
         for index, username in enumerate(targets):
             try:
-                await deliver_recipient(bot, database, username, lead_filter)
+                await deliver_recipient(bot, database, username, lead_filter, allowed_usernames)
             except Exception:
                 LOG.error("Delivery to %s failed", username, exc_info=True)
             if index < len(targets) - 1:
@@ -142,16 +149,17 @@ async def monitor(database, settings, telegram, browser, trigger: asyncio.Event)
     seeded = False
     configured = [source.value for source in settings.sources]
     lead_filter = getattr(settings, "lead_filter", None)
+    allowed = [Source.parse(item["url"]).value for item in settings.catalog] if settings.catalog_only else None
     next_search = 0
     while True:
         try:
             if not seeded:
                 await seed(database, settings)
                 seeded = True
-            if monotonic() >= next_search:
+            if allowed is None and monotonic() >= next_search:
                 next_search = monotonic() + settings.interval_seconds
                 await discover(database, settings, telegram, browser)
-            rows = await database.communities.due(settings.interval_seconds, configured)
+            rows = await database.communities.due(settings.interval_seconds, configured, allowed)
             if not rows:
                 if await wait_for_wakeup(trigger, min(60, settings.interval_seconds)):
                     next_search = 0

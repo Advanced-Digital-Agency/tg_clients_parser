@@ -29,6 +29,44 @@ class LeadFilterTests(unittest.TestCase):
     def setUp(self):
         self.lead_filter = LeadFilter()
 
+    def test_articles_and_url_tokens_are_not_requests(self):
+        article = (
+            "ИИС-3: что это, как работает, как открыть, условия | РБК Инвестиции\n"
+            "https://www.rbc.ru/quote/news/article/659e5c1e9a794779c7f1fbac"
+        )
+        result = self.lead_filter.evaluate(article)
+        self.assertFalse(result.matched)
+        self.assertFalse(result.services)
+        self.assertFalse(result.intents)
+        for text in (
+            "ИИС-3: условия https://www.rbc.ru/quote/news/article/123",
+            "Можно ли создать интернет магазин в чат-ботах? Таким образом можно заказать товар. Приглашаем вас на наш курс",
+            "Я ХОЧУ БОТА!!! Почему не получается? Давайте разберёмся. Заказчик должен уметь работать, ему нужна админка",
+            "Почему умирают чат-боты? Предприниматель ищет самый дешевый вариант разработки чат-бота",
+            "Новости сайта https://example.org/quote/news",
+            "Нужен ли сайт малому бизнесу?",
+            "Почему бизнесу нужен интернет-магазин",
+            "Как заказать сайт и не переплатить",
+            "Ищу информацию про ИИС",
+            "Что нужно знать о создании сайта",
+            "Как создать интернет-магазин: что нужно для старта",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(self.lead_filter.match(text))
+
+    def test_orders_with_references(self):
+        for text in (
+            "Нужен интернет-магазин как https://example.org/news",
+            "Хочу заказать сайт для магазина",
+            "Надо сделать магазин на Shopify",
+            "Нужен магазин под ключ",
+            "Хочу создать магазин в Telegram",
+            "Нужен ИИ для обработки заявок",
+            "Нужен личный кабинет для клиентов",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(self.lead_filter.match(text))
+
     def test_junk_and_irrelevant_posts_are_rejected(self):
         for text in (
             "https://github.com/shahraizali/awesome-django",
@@ -146,6 +184,17 @@ class LeadFilterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "services"):
             LeadFilter.from_config({"services": "сайт"})
 
+    def test_packaged_catalog_is_limited_to_project_sources(self):
+        with patch.dict(os.environ, {"TG_BOT_SECRET_KEY": "1:dummy", "DATABASE_URL": "unused"}, clear=True):
+            settings = Settings.from_env()
+        self.assertTrue(settings.catalog_only)
+        self.assertFalse(settings.queries or settings.directories or settings.sources)
+        self.assertEqual({item["url"] for item in settings.catalog}, {
+            "https://t.me/freelance_ads_group", "https://t.me/freelanceoffer",
+            "https://t.me/freelancerai_it", "https://t.me/freelancerai_design",
+            "https://t.me/design_work_freelance", "https://t.me/freelancehuntprojects",
+        })
+
     def test_settings_read_custom_filters_from_discovery_json(self):
         values = {
             "TG_BOT_SECRET_KEY": "1:secret",
@@ -205,6 +254,18 @@ class FilterIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(database.delivered_calls, [("@alice", Delivery(junk, 0), True)])
         bot.get_chat.assert_not_awaited()
         bot.send_message.assert_not_awaited()
+
+        old = replace(POST, source="https://t.me/partner_bass_biznes_start/736")
+        database.delivery = Delivery(old, 0)
+        await deliver_recipient(bot, database, "@alice", LeadFilter(), {"example"})
+        self.assertEqual(database.delivered_calls[-1], ("@alice", Delivery(old, 0), True))
+        bot.get_chat.assert_not_awaited()
+
+        database.delivery = Delivery(POST, 0)
+        bot.get_chat.return_value = Mock(type="private", username="alice")
+        with patch("tg_clients_parser.tg.bot.DELIVERY_PAUSE", 0):
+            await deliver_recipient(bot, database, "@alice", LeadFilter(), {"example"})
+        bot.send_message.assert_awaited_once()
 
 
 if __name__ == "__main__":

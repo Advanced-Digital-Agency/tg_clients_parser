@@ -2,9 +2,12 @@
 
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import re
 
+LOG = logging.getLogger(__name__)
+URL = re.compile(r"\b(?:https?://|www\.|t\.me/)\S+", re.I)
 DEFAULT_FILTERS = Path(__file__).with_name("filters.json")
 
 
@@ -38,9 +41,12 @@ def _compile(term: str) -> re.Pattern[str]:
     if not normalized:
         raise ValueError("Filter terms must not be empty")
     left = r"(?<![a-zа-я0-9])"
-    # Short Latin terms such as "ai", "crm" and "job" must be whole words,
-    # otherwise "ai" would match "said" and "job" would match "jobless".
-    right = r"(?![a-zа-я0-9])" if re.fullmatch(r"[a-z]{1,3}", normalized) else ""
+    # Keep ИИ distinct from ИИС and "нужен ли" from "нужен личный кабинет".
+    whole_word = (
+        normalized == "ии" or normalized.endswith(" ли")
+        or re.fullmatch(r"[a-z]{1,3}", normalized)
+    )
+    right = r"(?![a-zа-я0-9])" if whole_word else ""
     return re.compile(left + re.escape(normalized) + right)
 
 
@@ -140,7 +146,7 @@ class LeadFilter:
         return tuple(term for term, pattern in zip(terms, patterns) if pattern.search(text))
 
     def evaluate(self, text: str) -> FilterResult:
-        normalized = normalize(text)
+        normalized = normalize(URL.sub(" ", text))
         services = self._matched(self.services, self._service_patterns, normalized)
         intents = self._matched(self.intent, self._intent_patterns, normalized)
         excluded = self._matched(self.exclude, self._exclude_patterns, normalized)
@@ -179,6 +185,7 @@ class LeadFilter:
             and score >= self.min_score
             and not too_long
         )
+        LOG.debug("Lead matched=%s services=%s intent=%s reasons=%s", matched, services, intents, messages)
         return FilterResult(
             matched=matched, score=score, services=services, intents=intents,
             excluded=excluded, providers=providers, messages=messages,

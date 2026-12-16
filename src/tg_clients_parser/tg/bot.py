@@ -10,7 +10,7 @@ from aiogram.types import LinkPreviewOptions, Message
 
 from ..db import Database, Delivery
 from ..filters import LeadFilter
-from ..models import Post
+from ..models import Post, Source
 
 LOG = logging.getLogger(__name__)
 MOSCOW = ZoneInfo("Europe/Moscow")
@@ -112,6 +112,7 @@ def report_parts(post: Post) -> list[str]:
 
 async def deliver_recipient(
     bot: Bot, database: Database, username: str, lead_filter: LeadFilter | None = None,
+    allowed_usernames: set[str] | None = None,
 ) -> None:
     chat_id = await database.chat_id(username)
     if chat_id is None:
@@ -122,6 +123,10 @@ async def deliver_recipient(
             async with database.claim(username) as (connection, delivery):
                 if delivery is None:
                     return
+                if allowed_usernames is not None and Source.parse(delivery.post.source).username not in allowed_usernames:
+                    LOG.debug("Skipping queued post outside the active catalog, peer=%s", delivery.post.peer_id)
+                    await database.delivered(connection, username, delivery, complete=True)
+                    continue
                 if lead_filter is not None and not lead_filter.match(delivery.post.task):
                     # Posts queued before the filter was enabled must not reach recipients.
                     await database.delivered(connection, username, delivery, complete=True)

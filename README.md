@@ -193,10 +193,16 @@ exercise the full service against a local Bot API fixture.
 ## Automatic discovery
 
 The wheel and Docker image include [discovery.json](src/tg_clients_parser/discovery.json).
-No source list is needed in the environment. The catalog contains 2,685 unique
-public links. The agent prioritizes 28 public pages researched for Belarus and
-Russia. Other entries come from the repository CSV and have no country claim.
-See the [research notes](docs/ru/research.md) for evidence and limitations.
+The default catalog uses six project feeds and exchanges selected from the
+repository CSV by title and description. With `catalog_only: true`, automatic
+scans only visit these communities, even on databases with older sources.
+Pending reports outside the current public list are skipped and marked complete.
+This queue check applies when all explicit sources are @handles or public links
+(or none are set). Invites and titles cannot reliably be mapped to post links,
+so configurations using them retain text-only filtering for pending reports.
+Explicit `sources` still run separately. No historical records are deleted.
+Omit this flag or set it to false to enable open discovery as described below.
+The [regional research](docs/ru/research.md) documents the previous catalog.
 
 To customize discovery, set `DISCOVERY_CONFIG` to a local JSON file replacing
 the packaged one. Move any previous manually configured sources to `sources`

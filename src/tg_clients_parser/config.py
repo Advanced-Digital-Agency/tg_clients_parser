@@ -40,6 +40,8 @@ class Settings:
     catalog: tuple[dict, ...] = ()
     lead_filter: LeadFilter = field(default_factory=LeadFilter)
 
+    catalog_only: bool = False
+
     @classmethod
     def from_env(cls) -> "Settings":
         bot_token = os.getenv("TG_BOT_SECRET_KEY")
@@ -70,6 +72,9 @@ class Settings:
             raise ValueError(f"Cannot read discovery JSON at {path}") from exc
         if not isinstance(config, dict):
             raise ValueError("Discovery configuration must be a JSON object")
+        catalog_only = config.get("catalog_only", False)
+        if not isinstance(catalog_only, bool):
+            raise ValueError("catalog_only must be a boolean")
         catalog = config.get("communities", [])
         if not isinstance(catalog, list) or not all(
             isinstance(item, dict) and isinstance(item.get("url"), str)
@@ -89,5 +94,5 @@ class Settings:
             tuple(read_list("queries", config.get("queries", []))),
             tuple(read_list("pages", config.get("pages", []))),
             tuple(catalog),
-            lead_filter,
+            lead_filter, catalog_only,
         )
