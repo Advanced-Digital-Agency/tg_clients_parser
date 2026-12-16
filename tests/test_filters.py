@@ -177,6 +177,17 @@ class LeadFilterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "services"):
             LeadFilter.from_config({"services": "сайт"})
 
+    def test_packaged_catalog_is_limited_to_project_sources(self):
+        with patch.dict(os.environ, {"TG_BOT_SECRET_KEY": "1:dummy", "DATABASE_URL": "unused"}, clear=True):
+            settings = Settings.from_env()
+        self.assertTrue(settings.catalog_only)
+        self.assertFalse(settings.queries or settings.directories or settings.sources)
+        self.assertEqual({item["url"] for item in settings.catalog}, {
+            "https://t.me/freelance_ads_group", "https://t.me/freelanceoffer",
+            "https://t.me/freelancerai_it", "https://t.me/freelancerai_design",
+            "https://t.me/design_work_freelance", "https://t.me/freelancehuntprojects",
+        })
+
     def test_settings_read_custom_filters_from_discovery_json(self):
         values = {
             "TG_BOT_SECRET_KEY": "1:secret",

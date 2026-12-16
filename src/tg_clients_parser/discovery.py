@@ -29,6 +29,9 @@ def links(text: str) -> set[str]:
 
 async def seed(database: Database, settings: Settings):
     await database.communities.add([s.value for s in settings.sources], "configured")
+    if settings.catalog_only:
+        await database.communities.add([Source.parse(item["url"]).value for item in settings.catalog], "catalog")
+        return
     # Older installs have links in posts but no community registry.
     existing = set()
     candidates = set()

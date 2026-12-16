@@ -274,19 +274,18 @@ class PostgreSQLTests(unittest.IsolatedAsyncioTestCase):
     async def test_discovery_seeds_searches_and_revisits_stored_sources(self):
         with patch.dict(os.environ, {"TG_BOT_SECRET_KEY": "1:dummy", "DATABASE_URL": "unused"}, clear=True):
             settings = Settings.from_env()
-        self.assertEqual(len(settings.catalog), len({item["url"] for item in settings.catalog}))
-        self.assertTrue({"BY", "RU"} <= {item.get("country") for item in settings.catalog})
-        settings = replace(settings, queries=("jobs",), directories=())
+        await self.database.communities.add(["@biznes_ufa"], "catalog")
+        await seed(self.database, settings)
+        allowed = [Source.parse(item["url"]).value for item in settings.catalog]
+        due = await self.database.communities.due(3600, [], allowed)
+        self.assertEqual({row["source"] for row in due}, set(allowed))
+        settings = replace(settings, catalog_only=False, queries=("jobs",), catalog=(
+            {"url": "https://t.me/regional", "country": "BY", "type": "group"},
+            {"url": "https://t.me/untyped"},
+        ))
         await self.database.save(POST, ())
         await seed(self.database, settings)
-        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM communities WHERE origin = 'regional'"), 28)
-        due = await self.database.communities.due(3600, ["@example"])
-        self.assertEqual({row["source"] for row in due[:28]}, {
-            Source.parse(item["url"]).value for item in settings.catalog if item.get("country")
-        })
-        self.assertTrue(await self.pool.fetchval(
-            "SELECT count(*) > 2500 FROM communities WHERE origin = 'catalog'"
-        ))
+        self.assertEqual(await self.pool.fetchval("SELECT count(*) FROM communities WHERE origin = 'regional'"), 1)
         await self.pool.execute("DELETE FROM communities WHERE origin IN ('catalog', 'regional')")
         chat = types.Channel(id=123, title="Jobs", photo=types.ChatPhotoEmpty(), date=DATE, username="JobsChat")
         client = AsyncMock(return_value=SimpleNamespace(chats=[chat]))

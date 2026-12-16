@@ -19,12 +19,13 @@ class Communities:
                 list(sources), origin, confirmed,
             )
 
-    async def due(self, interval: float, configured: list[str]):
+    async def due(self, interval: float, configured: list[str], allowed: list[str] | None = None):
         return await self.pool.fetch(
             """SELECT source, found_at FROM communities
                WHERE source <> ALL($1::text[])
+                 AND ($3::text[] IS NULL OR source = ANY($3::text[]))
                  AND (checked_at IS NULL OR checked_at <= now() - $2 * interval '1 second')
-               ORDER BY coalesce(checked_at, added_at), source LIMIT 50""", configured, interval,
+               ORDER BY coalesce(checked_at, added_at), source LIMIT 50""", configured, interval, allowed,
         )
 
     async def checked(self, value: str, reader: str | None) -> None:
