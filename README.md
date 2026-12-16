@@ -196,6 +196,10 @@ The wheel and Docker image include [discovery.json](src/tg_clients_parser/discov
 The default catalog uses six project feeds and exchanges selected from the
 repository CSV by title and description. With `catalog_only: true`, automatic
 scans only visit these communities, even on databases with older sources.
+Pending reports outside the current public list are skipped and marked complete.
+This queue check applies when all explicit sources are @handles or public links
+(or none are set). Invites and titles cannot reliably be mapped to post links,
+so configurations using them retain text-only filtering for pending reports.
 Explicit `sources` still run separately. No historical records are deleted.
 Omit this flag or set it to false to enable open discovery as described below.
 The [regional research](docs/ru/research.md) documents the previous catalog.

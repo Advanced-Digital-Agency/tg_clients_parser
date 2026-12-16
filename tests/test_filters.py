@@ -40,6 +40,9 @@ class LeadFilterTests(unittest.TestCase):
         self.assertFalse(result.intents)
         for text in (
             "ИИС-3: условия https://www.rbc.ru/quote/news/article/123",
+            "Можно ли создать интернет магазин в чат-ботах? Таким образом можно заказать товар. Приглашаем вас на наш курс",
+            "Я ХОЧУ БОТА!!! Почему не получается? Давайте разберёмся. Заказчик должен уметь работать, ему нужна админка",
+            "Почему умирают чат-боты? Предприниматель ищет самый дешевый вариант разработки чат-бота",
             "Новости сайта https://example.org/quote/news",
             "Нужен ли сайт малому бизнесу?",
             "Почему бизнесу нужен интернет-магазин",
@@ -251,6 +254,18 @@ class FilterIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(database.delivered_calls, [("@alice", Delivery(junk, 0), True)])
         bot.get_chat.assert_not_awaited()
         bot.send_message.assert_not_awaited()
+
+        old = replace(POST, source="https://t.me/partner_bass_biznes_start/736")
+        database.delivery = Delivery(old, 0)
+        await deliver_recipient(bot, database, "@alice", LeadFilter(), {"example"})
+        self.assertEqual(database.delivered_calls[-1], ("@alice", Delivery(old, 0), True))
+        bot.get_chat.assert_not_awaited()
+
+        database.delivery = Delivery(POST, 0)
+        bot.get_chat.return_value = Mock(type="private", username="alice")
+        with patch("tg_clients_parser.tg.bot.DELIVERY_PAUSE", 0):
+            await deliver_recipient(bot, database, "@alice", LeadFilter(), {"example"})
+        bot.send_message.assert_awaited_once()
 
 
 if __name__ == "__main__":

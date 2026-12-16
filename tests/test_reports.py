@@ -234,7 +234,7 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         parked = asyncio.Event()
         personal = asyncio.Event()
 
-        async def deliver(bot, database, username, lead_filter=None):
+        async def deliver(bot, database, username, lead_filter=None, allowed_usernames=None):
             nonlocal calls
             calls += 1
             delivered.append(username)
